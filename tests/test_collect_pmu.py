@@ -4,6 +4,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pmu
 import runspec
 from pmu import collect_pmu as worker
-from pmu import profiles, spec as adapter
+from pmu import spec as adapter
 
 
 def perf_text(profile, group, values=None):
@@ -29,15 +30,15 @@ def perf_text(profile, group, values=None):
     return "\n".join(lines) + "\n"
 
 
-def counts(platform):
-    groups = profiles.PROFILES[platform].groups
+def counts(profile):
+    groups = profile.groups
     return {(group, name): 100 for group, events in groups.items() for name in events}
 
 
 def raw_rows(profile, values=None, repeat=1):
     values = values or {}
     return [
-        dict(platform=profile.name, sample=sample, group=group, event=event, raw=code,
+        dict(**profile.identity, sample=sample, group=group, event=event, raw=code,
              count=values.get((group, event), 10), enabled_ns=1000, running_ns=1000)
         for sample in range(1, repeat + 1)
         for group, events in profile.groups.items()
@@ -46,6 +47,13 @@ def raw_rows(profile, values=None, repeat=1):
 
 
 class TestPMU(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("PMU_PLATFORM", "PMU_PROFILE", "PMU_REPEAT", "PMU_PERF"):
+            os.environ.pop(key, None)
+
     def test_detection(self):
         cases = [
             ("vendor_id : AuthenticAMD\ncpu family : 26\nmodel : 2", "zen5"),
@@ -55,26 +63,53 @@ class TestPMU(unittest.TestCase):
         ]
         for cpuinfo, expected in cases:
             with self.subTest(cpuinfo=cpuinfo):
-                self.assertEqual(profiles.platform_id(cpuinfo), expected)
+                self.assertEqual(pmu.platform_id(cpuinfo), expected)
 
     def test_profiles_own_their_groups(self):
-        expected = {
-            "zen5": list("12345678"),
-            "gnr": list("12345"),
-            "generic": ["core"],
-            "two_counters": ["execution", "branch"],
-        }
-        for name, groups in expected.items():
-            with self.subTest(name=name):
-                self.assertEqual(list(pmu.load_profile(name).groups), groups)
+        for platform, name, groups in [
+            ("zen5", "default", list("12345678")),
+            ("gnr", "default", list("12345")),
+            ("generic", "default", ["core"]),
+            ("zen5", "generic", ["core"]),
+            ("gnr", "two_counters", ["execution", "branch"]),
+        ]:
+            with self.subTest(platform=platform, name=name):
+                profile = pmu.load_profile(name, platform=platform)
+                self.assertEqual(profile.identity, {"platform": platform, "profile": name})
+                self.assertEqual(list(profile.groups), groups)
+        with self.assertRaisesRegex(ValueError, "unknown profile"):
+            pmu.load_profile("branch", platform="generic")
+        with self.assertRaisesRegex(ValueError, "unknown PMU platform"):
+            pmu.load_profile(platform="unknown")
+
+    def test_branch_profile(self):
+        for platform, codes in [
+            ("zen5", ["r00c0", "r0076", "r00c2", "r00c3"]),
+            ("gnr", ["r00c4", "r00c5", "r003c", "r00c0"]),
+        ]:
+            with self.subTest(platform=platform):
+                profile = pmu.load_profile("branch", platform=platform)
+                self.assertEqual(list(profile.groups), ["1"])
+                self.assertEqual(list(profile.groups["1"].values()), codes)
+                values = dict(zip(codes, [1000, 500, 200, 4] if platform == "zen5"
+                                  else [200, 4, 500, 1000]))
+                data = {("1", name): values[code] for name, code in profile.groups["1"].items()}
+                self.assertEqual(profile.metrics(data), {
+                    "instructions": 1000, "cycles": 500, "ipc": 2,
+                    "branches": 200, "branch_misses": 4,
+                    "branch_mispredict_rate": 0.02, "branch_mpki": 4,
+                })
+                empty = profile.metrics(dict.fromkeys(data, 0))
+                self.assertIsNone(empty["branch_mispredict_rate"])
+                self.assertIsNone(empty["branch_mpki"])
 
     def test_each_group_has_ipc_and_fits_counters(self):
         for platform, sizes, pair in [
             ("zen5", [6, 6, 6, 5, 5, 6, 5, 6], ("r00c0", "r0076")),
             ("gnr", [9, 9, 8, 9, 5], ("r003c", "r00c0")),
         ]:
-            profile = pmu.load_profile(platform)
-            data = counts(platform)
+            profile = pmu.load_profile(platform=platform)
+            data = counts(profile)
             ins, cycles = profile.ipc_events
             for group, events in profile.groups.items():
                 codes = list(events.values())
@@ -87,15 +122,15 @@ class TestPMU(unittest.TestCase):
 
     def test_execution_metrics_use_only_the_first_group(self):
         cases = [
-            ("zen5", "1", "ex_ret_instr", "ls_not_halted_cyc"),
-            ("gnr", "1", "inst_retired.any_p", "cpu_clk_unhalted.thread_p"),
-            ("generic", "core", "instructions", "cycles"),
-            ("two_counters", "execution", "instructions", "cycles"),
+            ("zen5", "default", "1", "ex_ret_instr", "ls_not_halted_cyc"),
+            ("gnr", "default", "1", "inst_retired.any_p", "cpu_clk_unhalted.thread_p"),
+            ("generic", "default", "core", "instructions", "cycles"),
+            ("generic", "two_counters", "execution", "instructions", "cycles"),
         ]
-        for platform, group, instructions, cycles in cases:
-            with self.subTest(platform=platform):
-                profile = pmu.load_profile(platform)
-                data = counts(platform)
+        for platform, name, group, instructions, cycles in cases:
+            with self.subTest(platform=platform, profile=name):
+                profile = pmu.load_profile(name, platform=platform)
+                data = counts(profile)
                 data[group, instructions] = 2**53 + 1
                 data[group, cycles] = 2**52
                 metrics = profile.metrics(data)
@@ -108,11 +143,60 @@ class TestPMU(unittest.TestCase):
                 self.assertEqual(metrics["cycles"], 0)
                 self.assertIsNone(metrics["ipc"])
 
+    def test_collection_environment_and_explicit_overrides(self):
+        os.environ.update(PMU_PLATFORM="zen5", PMU_PROFILE="branch", PMU_REPEAT="2",
+                          PMU_PERF="/path/to/perf")
+        with patch.object(worker, "run") as run:
+            worker.main(["--", "prog"])
+            args = run.call_args.args[0]
+            self.assertEqual((args.platform, args.profile, args.repeat, args.perf),
+                             ("zen5", "branch", 2, "/path/to/perf"))
+            command = pmu.command(["prog"], output="dest", platform="gnr", profile="default",
+                                  repeat=1, perf="perf")
+            worker.main(command[2:])
+            args = run.call_args.args[0]
+            self.assertEqual((args.platform, args.profile, args.repeat, args.perf),
+                             ("gnr", "default", 1, "perf"))
+        for repeat in ("0", "-1", "invalid"):
+            os.environ["PMU_REPEAT"] = repeat
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                worker.main(["--", "prog"])
+
+    def test_branch_report_uses_recorded_profile_and_rejects_mixing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first = root / "case_1.pmu"
+            second = root / "case_2.pmu"
+            os.environ["PMU_PROFILE"] = "branch"
+            with patch.object(pmu, "platform_id", return_value="zen5"), \
+                    patch.object(worker, "measure") as measure, \
+                    patch.object(worker, "adopt_unwaited_children"):
+                profile = pmu.load_profile("branch")
+                measure.return_value = pmu.parse_stat(profile, "1", perf_text(profile, "1"))
+                self.assertEqual(worker.main(["-q", "-o", str(first), "--", "prog"]), 0)
+                measure.assert_called_once()
+            os.environ.update(PMU_PLATFORM="gnr", PMU_PROFILE="default", PMU_REPEAT="invalid")
+            with patch.object(pmu, "platform_id", side_effect=AssertionError("offline detection")):
+                self.assertEqual(worker.main(["--report", temp, "-q"]), 0)
+            for path in root.rglob("*.csv"):
+                with path.open() as f:
+                    row = next(csv.DictReader(f))
+                    self.assertEqual((row["platform"], row["profile"]), ("zen5", "branch"))
+            for platform, source in [("gnr", None), (None, "default")]:
+                with self.assertRaisesRegex(ValueError, "recorded"):
+                    adapter.report(root, source=source, platform=platform, quiet=True)
+            second.mkdir()
+            result = json.loads((first / "result.json").read_text())
+            for change in ({"profile": "default"}, {"platform": "gnr"}):
+                (second / "result.json").write_text(json.dumps({**result, **change}))
+                with self.assertRaisesRegex(ValueError, "inconsistent PMU profile"):
+                    adapter.report(root, quiet=True)
+
     def test_report_rejects_missing_or_mismatched_plan(self):
         with tempfile.TemporaryDirectory() as temp:
             task = Path(temp) / "case_1.pmu"
             task.mkdir()
-            meta = dict(platform="zen5", repeat=1)
+            meta = dict(platform="zen5", profile="default", repeat=1)
             for plan in (None, {"1": {"other": "rffff"}}):
                 meta["groups"] = plan
                 (task / "result.json").write_text(json.dumps(meta))
@@ -121,8 +205,8 @@ class TestPMU(unittest.TestCase):
 
     def test_named_counts_are_independent_of_event_order(self):
         for name in ("zen5", "gnr"):
-            profile = pmu.load_profile(name)
-            data = {key: i for i, key in enumerate(counts(name), start=1)}
+            profile = pmu.load_profile(platform=name)
+            data = {key: i for i, key in enumerate(counts(profile), start=1)}
             expected = profile.metrics(data)
             # Change the plan order in memory only. Do not schedule it on hardware.
             reversed_groups = {
@@ -137,8 +221,8 @@ class TestPMU(unittest.TestCase):
                 self.assertEqual(pmu.total(profile, rows), expected)
 
     def test_strict_group(self):
-        gnr = pmu.load_profile("gnr")
-        zen5 = pmu.load_profile("zen5")
+        gnr = pmu.load_profile(platform="gnr")
+        zen5 = pmu.load_profile(platform="zen5")
         self.assertTrue(gnr.selector("1").startswith("{cpu/config=0x08a4,"))
         self.assertTrue(gnr.selector("1").endswith("}:uD"))
         self.assertIn(
@@ -160,7 +244,8 @@ class TestPMU(unittest.TestCase):
                 pmu.parse_stat(gnr, "4", bad)
 
     def test_gnr_group_denominators(self):
-        data = counts("gnr")
+        profile = pmu.load_profile(platform="gnr")
+        data = counts(profile)
         data.update({
             ("4", "l2_rqsts.all_demand_data_rd"): 6, ("4", "l2_rqsts.all_rfo"): 4,
             ("4", "l2_rqsts.demand_data_rd_miss"): 2, ("4", "l2_rqsts.rfo_miss"): 3,
@@ -169,7 +254,7 @@ class TestPMU(unittest.TestCase):
             ("5", "mem_inst_retired.any"): 400, ("3", "mem_inst_retired.any"): 800,
             ("5", "inst_retired.any_p"): 2000, ("3", "inst_retired.any_p"): 4000,
         })
-        metrics = profiles.gnr_metrics(data)
+        metrics = profile.metrics(data)
         self.assertEqual(len(metrics), 33)
         self.assertAlmostEqual(metrics["l1d_miss_ratio"], (10 / 2000) / (800 / 4000))
         self.assertEqual(metrics["l1d_mpki"], 5)
@@ -182,11 +267,12 @@ class TestPMU(unittest.TestCase):
         self.assertIsNone(metrics["itlb_walk_rate"])
         self.assertIsNone(metrics["l1_itlb_miss_ratio"])
         data["3", "mem_inst_retired.any"] = 0
-        self.assertIsNone(profiles.gnr_metrics(data)["l1d_miss_ratio"])
-        self.assertEqual(profiles.gnr_metrics(data)["l1d_mpki"], 5)
+        self.assertIsNone(profile.metrics(data)["l1d_miss_ratio"])
+        self.assertEqual(profile.metrics(data)["l1d_mpki"], 5)
 
     def test_zen5_sources(self):
-        data = counts("zen5")
+        profile = pmu.load_profile(platform="zen5")
+        data = counts(profile)
         data.update({
             ("2", "ls_not_halted_cyc"): 200, ("3", "ls_not_halted_cyc"): 400,
             ("6", "ls_dispatch.all"): 450, ("6", "ls_pref_instr_disp.all"): 50,
@@ -196,7 +282,7 @@ class TestPMU(unittest.TestCase):
             ("8", "l2_cache_req_stat.ls_rd_blk_c"): 4,
             ("8", "ls_dispatch.all"): 200,
         })
-        metrics = profiles.zen5_metrics(data)
+        metrics = profile.metrics(data)
         self.assertEqual(len(metrics), 33)
         self.assertAlmostEqual(metrics["tma_light_operations"], 100 / 1600 - 100 / 3200)
         self.assertAlmostEqual(metrics["l1d_miss_ratio"], 0.25)
@@ -206,8 +292,8 @@ class TestPMU(unittest.TestCase):
         self.assertAlmostEqual(metrics["dtlb_walk_rate"], 0.5)
         data["6", "ls_pref_instr_disp.all"] = 450
         data["3", "ls_not_halted_cyc"] = 0
-        self.assertIsNone(profiles.zen5_metrics(data)["l1d_miss_ratio"])
-        self.assertIsNone(profiles.zen5_metrics(data)["tma_light_operations"])
+        self.assertIsNone(profile.metrics(data)["l1d_miss_ratio"])
+        self.assertIsNone(profile.metrics(data)["tma_light_operations"])
 
     def test_builder_preserves_streams_and_argv(self):
         ctx = runspec.CommandContext("prog", ["a b", "x;y"], "in", "out", "err",
@@ -256,7 +342,7 @@ class TestPMU(unittest.TestCase):
             self.assertEqual(runspec.Command(inline(ctx)).argv[1:], builder(ctx)[2:])
 
     def test_generic_and_profile_files(self):
-        p = pmu.load_profile("generic")
+        p = pmu.load_profile(platform="generic")
         self.assertEqual(p.selector("core"), "{cycles,instructions,branches,branch-misses}:uD")
         rows = [dict(group="core", event=name, count=str(v))
                 for name, v in zip(p.groups["core"], [50, 100, 20, 1])]
@@ -273,16 +359,15 @@ class TestPMU(unittest.TestCase):
             pmu.summarize(p, rows[:-1])
         with self.assertRaises(ValueError):
             pmu.summarize(p, [*rows, dict(rows[0], platform="gnr")])
-        self.assertEqual(list(pmu.load_profile("two_counters").groups), ["execution", "branch"])
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "example.py"
             path.write_text("from pmu import Profile\n"
                             "PROFILE = Profile('one', {'a': ['cycles']}, "
                             "lambda d: {'ticks': d['a', 'cycles']})\n")
-            custom = pmu.load_profile(path)
+            custom = pmu.load_profile(path, platform="generic")
             self.assertEqual(custom.metrics({("a", "cycles"): 42}), {"ticks": 42})
             with self.assertRaises(ValueError):
-                pmu.load_profile(recorded=str(path))
+                pmu.load_profile(platform="generic", recorded=str(path))
         with self.assertRaises(ValueError):
             pmu.Profile("bad", {"../escape": ["cycles"]}, lambda d: {})
 
@@ -291,7 +376,7 @@ class TestPMU(unittest.TestCase):
             root = Path(temp)
             source = root / "in"
             source.write_bytes(b"abc")
-            p = pmu.load_profile("generic")
+            p = pmu.load_profile(platform="generic")
             out, err = root / "out", root / "err"
             out.write_bytes(b"old")
             err.write_bytes(b"old")
@@ -343,8 +428,8 @@ class TestPMU(unittest.TestCase):
             run = root / "run_002"
             item = run / "case_1.pmu"
             item.mkdir(parents=True)
-            profile = pmu.load_profile("generic")
-            meta = dict(platform="generic", groups=profile.groups, repeat=1)
+            profile = pmu.load_profile(platform="generic")
+            meta = dict(**profile.identity, groups=profile.groups, repeat=1)
             (item / "result.json").write_text(json.dumps(meta))
             pmu.write_csv(item / "raw.csv", raw_rows(profile))
             info = dict(log_dir="/original", iteration=2, benchmarks=[
@@ -356,7 +441,7 @@ class TestPMU(unittest.TestCase):
             self.assertFalse((root / "summary").exists())
 
     def test_incomplete_samples_cannot_compensate_for_each_other(self):
-        profile = pmu.load_profile("generic")
+        profile = pmu.load_profile(platform="generic")
         rows = [
             dict(group="core", event=name, count=10)
             for name in profile.groups["core"]
@@ -375,13 +460,13 @@ class TestPMU(unittest.TestCase):
             pmu.Profile("demo", {"group": {"cycles", "instructions"}}, dict)
 
     def test_collection_and_reports_omit_cpu(self):
-        profile = pmu.load_profile("generic")
+        profile = pmu.load_profile(platform="generic")
         counters = pmu.parse_stat(profile, "core", perf_text(profile, "core"))
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "task"
             with patch.object(worker, "measure", return_value=counters), \
                     patch.object(worker, "adopt_unwaited_children"):
-                args = ["--profile", "generic", "-q", "-o", str(dest), "--", "unused"]
+                args = ["--platform", "generic", "-q", "-o", str(dest), "--", "unused"]
                 self.assertEqual(worker.main(args), 0)
             self.assertNotIn("cpu", json.loads((dest / "result.json").read_text()))
             # No perf files were created by the mocked collector.
@@ -395,10 +480,10 @@ class TestPMU(unittest.TestCase):
     def test_report_quiet_preserves_csv(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            profile = pmu.load_profile("generic")
+            profile = pmu.load_profile(platform="generic")
             item = root / "example_1.pmu"
             item.mkdir()
-            meta = dict(platform="generic", groups=profile.groups, repeat=1)
+            meta = dict(**profile.identity, groups=profile.groups, repeat=1)
             (item / "result.json").write_text(json.dumps(meta))
             pmu.write_csv(item / "raw.csv", raw_rows(profile))
             out, err = io.StringIO(), io.StringIO()
@@ -416,8 +501,8 @@ class TestPMU(unittest.TestCase):
             root = Path(temp)
             item = root / "case_1.pmu"
             item.mkdir()
-            p = pmu.load_profile("generic")
-            meta = dict(platform=p.name, groups=p.groups, repeat=1, metrics={"ipc": 9})
+            p = pmu.load_profile(platform="generic")
+            meta = dict(**p.identity, groups=p.groups, repeat=1, metrics={"ipc": 9})
             (item / "result.json").write_text(json.dumps(meta))
             (item / "metrics.csv").write_text("ipc\n8\n")
             (item / "001-core.perf").write_text(perf_text(p, "core", {"instructions": 70}))
@@ -425,7 +510,7 @@ class TestPMU(unittest.TestCase):
                 adapter.report(root, quiet=True)
             rows = raw_rows(p, {("core", "instructions"): 30})
             pmu.write_csv(item / "raw.csv", rows[::-1])
-            with patch.object(pmu, "parse_stat", side_effect=AssertionError("unexpected perf read")):
+            with patch.object(pmu, "parse_stat", side_effect=AssertionError("perf read")):
                 adapter.report(root, quiet=True)
             with (root / "summary/benchmark_metrics.csv").open() as stream:
                 self.assertEqual(float(next(csv.DictReader(stream))["ipc"]), 3)
@@ -437,8 +522,8 @@ class TestPMU(unittest.TestCase):
             root = Path(temp)
             item = root / "case_1.pmu"
             item.mkdir()
-            p = pmu.load_profile("generic")
-            meta = dict(platform=p.name, groups=p.groups, repeat=2)
+            p = pmu.load_profile(platform="generic")
+            meta = dict(**p.identity, groups=p.groups, repeat=2)
             (item / "result.json").write_text(json.dumps(meta))
             for n in (1, 2):
                 (item / f"{n:03d}-core.perf").write_text(perf_text(p, "core"))
@@ -447,6 +532,8 @@ class TestPMU(unittest.TestCase):
                 ("missing sample", rows[:4]),
                 ("duplicate", rows + [rows[1]]),
                 ("extra sample", rows + [dict(rows[1], sample=3)]),
+                ("wrong platform", [dict(rows[0], platform="zen5"), *rows[1:]]),
+                ("wrong profile", [dict(rows[0], profile="branch"), *rows[1:]]),
                 ("wrong code", [dict(rows[0], raw="rffff"), *rows[1:]]),
                 ("multiplexed", [dict(rows[0], running_ns=999), *rows[1:]]),
                 ("invalid count", [dict(rows[0], count="n.a."), *rows[1:]]),
@@ -479,20 +566,20 @@ class TestPMU(unittest.TestCase):
                     patch.object(worker, "adopt_unwaited_children"), \
                     patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"payload"))), \
                     contextlib.redirect_stderr(io.StringIO()):
-                argv = ["--profile", "gnr", "--stdin", "-", "-o", str(output), "--", "unused"]
+                argv = ["--platform", "gnr", "--stdin", "-", "-o", str(output), "--", "unused"]
                 rc = worker.main(argv)
             self.assertNotEqual(rc, 0)
             self.assertEqual(seen, [(g, b"payload", False) for g in ("1", "2", "3")])
             self.assertFalse((output / "result.json").exists())
 
     def test_summary_sums_by_group_before_division(self):
-        profile = pmu.load_profile("zen5")
+        profile = pmu.load_profile(platform="zen5")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for index, (ins, cycles) in enumerate([(100, 50), (300, 300)], 1):
                 item = root / f"task_{index}.pmu"
                 item.mkdir()
-                meta = dict(platform="zen5", groups=profile.groups, repeat=1)
+                meta = dict(**profile.identity, groups=profile.groups, repeat=1)
                 (item / "result.json").write_text(json.dumps(meta))
                 data = raw_rows(profile, {
                     ("1", "ex_ret_instr"): ins,

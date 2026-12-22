@@ -134,7 +134,7 @@ def measure(profile, perf, command, group, path, streams, emit):
 
 
 def run(args):
-    profile = load_profile(args.profile)
+    profile = load_profile(args.profile, platform=args.platform)
     adopt_unwaited_children()
     perf = args.perf or str(Path.home() / "perf")
     if not args.perf and not os.access(perf, os.X_OK):
@@ -145,10 +145,11 @@ def run(args):
     else:
         output = Path(tempfile.mkdtemp(prefix="pmu-", dir=".")).resolve()
     if not args.quiet:
-        print(f"PMU {profile.name}: {len(profile.groups)} group(s) -> {output}", file=sys.stderr)
+        print(f"PMU {profile.platform}/{profile.name}: {len(profile.groups)} group(s) -> {output}",
+              file=sys.stderr)
 
     raw = []
-    key = {"platform": profile.name}
+    key = profile.identity
     with input_file(args.stdin) as source:
         streams = Streams(
             source, args.stdout or output / "stdout", args.stderr or output / "stderr",
@@ -183,10 +184,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, help="new output directory for a command")
     parser.add_argument("--report", type=Path, help="summarize command raw.csv files")
-    parser.add_argument("--profile", default=os.environ.get("PMU_PROFILE", "auto"),
-                        help="auto, generic, two_counters, zen5, gnr or a Python profile file")
-    parser.add_argument("--perf", default=os.environ.get("PMU_PERF"), help="~/perf or PATH")
-    parser.add_argument("--repeat", type=int, default=1, help="repeat all profile groups N times")
+    parser.add_argument("--platform", help="auto, zen5, gnr or generic (PMU_PLATFORM)")
+    parser.add_argument("--profile",
+                        help="default, branch, generic, two_counters or FILE.py (PMU_PROFILE)")
+    parser.add_argument("--perf", help="perf executable (PMU_PERF, then ~/perf or PATH)")
+    parser.add_argument("--repeat", type=int, help="rounds per command (PMU_REPEAT, default 1)")
     parser.add_argument("--stdin", type=Path, default=Path(os.devnull),
                         help="input file, reopened for each pass; - spools a pipe once")
     parser.add_argument("--stdout", type=Path, help="program output (default: OUTPUT/stdout)")
@@ -198,11 +200,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command[:1] == ["--"]:
         args.command.pop(0)
-    if bool(args.command) == bool(args.report) or args.repeat <= 0:
-        parser.error("use -- COMMAND [ARGS...] or --report DIR; --repeat must be positive")
+    if bool(args.command) == bool(args.report):
+        parser.error("use -- COMMAND [ARGS...] or --report DIR")
+    # The shell used for offline analysis may target a different machine or plan.
+    if args.command:
+        args.platform = args.platform or os.getenv("PMU_PLATFORM") or "auto"
+        args.profile = args.profile or os.getenv("PMU_PROFILE")
+        args.perf = args.perf or os.getenv("PMU_PERF")
+        if args.repeat is None:
+            try:
+                args.repeat = int(os.getenv("PMU_REPEAT", "1"))
+            except ValueError:
+                parser.error("PMU_REPEAT must be a positive integer")
+        if args.repeat <= 0:
+            parser.error("--repeat / PMU_REPEAT must be positive")
     try:
         if args.report:
-            report(args.report, args.output, args.profile, quiet=args.quiet)
+            report(args.report, args.output, args.profile, platform=args.platform, quiet=args.quiet)
         else:
             run(args)
     except subprocess.CalledProcessError as exc:

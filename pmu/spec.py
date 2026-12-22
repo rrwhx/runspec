@@ -79,7 +79,8 @@ def _task_rows(profile, meta, path, repeat):
     source = path / "raw.csv"
     if type(repeat) is not int or repeat < 1:
         raise ValueError(f"{path / 'result.json'}: invalid repeat count")
-    required = {"platform", "sample", "group", "event", "raw", "count", "enabled_ns", "running_ns"}
+    required = {"platform", "profile", "sample", "group", "event", "raw", "count",
+                "enabled_ns", "running_ns"}
     data = {}
     with source.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
@@ -87,8 +88,9 @@ def _task_rows(profile, meta, path, repeat):
         if not required.issubset(fields) or len(set(fields)) != len(fields):
             raise ValueError(f"{source}: invalid raw CSV header")
         for row in reader:
-            if None in row or None in row.values() or row["platform"] != profile.name:
-                raise ValueError(f"{source}:{reader.line_num}: invalid PMU row or platform")
+            if (None in row or None in row.values() or row["platform"] != profile.platform
+                    or row["profile"] != profile.name):
+                raise ValueError(f"{source}:{reader.line_num}: invalid PMU row or profile")
             key = row["sample"], row["group"], row["event"]
             if key in data:
                 raise ValueError(f"{source}: duplicate counter {key}")
@@ -116,7 +118,7 @@ def _task_rows(profile, meta, path, repeat):
         raise ValueError(f"{source}: unexpected counter {next(iter(data))}")
 
 
-def report(root, output=None, source="auto", *, quiet=False):
+def report(root, output=None, source=None, *, platform=None, quiet=False):
     """Pool counters within each case and iteration, never average command ratios."""
     from . import load_profile, summary_rows, write_csv
 
@@ -131,10 +133,12 @@ def report(root, output=None, source="auto", *, quiet=False):
         if output == path.resolve():
             raise ValueError(f"summary would overwrite command data: {path}")
         result = json.loads((path / "result.json").read_text())
-        platform = result["platform"]
         if profile is None:
-            profile = load_profile(source, recorded=platform)
-        if platform != profile.name or result.get("groups") != profile.groups:
+            profile = load_profile(source, platform=result["platform"], recorded=result["profile"])
+            if platform not in (None, "auto", profile.platform):
+                raise ValueError(f"recorded platform {profile.platform!r} != {platform!r}")
+        if (result["platform"] != profile.platform or result["profile"] != profile.name
+                or result.get("groups") != profile.groups):
             raise ValueError(f"inconsistent PMU profile in {path}")
 
         task = identity or infer_identity(path, result)
@@ -142,7 +146,7 @@ def report(root, output=None, source="auto", *, quiet=False):
             raise ValueError(f"duplicate PMU input: {task}")
         tasks.add(task)
         benchmark, iteration, index = task
-        meta = dict(platform=platform, benchmark=benchmark, iteration=iteration, index=index)
+        meta = dict(**profile.identity, benchmark=benchmark, iteration=iteration, index=index)
 
         counts = Counter()
         try:
@@ -158,7 +162,7 @@ def report(root, output=None, source="auto", *, quiet=False):
         raise ValueError(f"no complete PMU samples: {root}")
     bench_raw, bench_metrics = [], []
     for (benchmark, iteration), counts in sorted(cases.items()):
-        key = dict(platform=profile.name, benchmark=benchmark, iteration=iteration)
+        key = dict(**profile.identity, benchmark=benchmark, iteration=iteration)
         bench_raw.extend({**key, **row} for row in summary_rows(profile, counts))
         bench_metrics.append({**key, **profile.metrics(dict(counts))})
 

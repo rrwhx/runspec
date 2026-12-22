@@ -17,6 +17,25 @@ from .spec import build as build
 _RAW_CODE = re.compile(r"r[0-9a-fA-F]+")
 
 
+_CPU_MODELS = {
+    ("AuthenticAMD", "26", "2"): "zen5",
+    ("GenuineIntel", "6", "173"): "gnr",
+}
+
+
+def platform_id(cpuinfo=None):
+    if cpuinfo is None:
+        cpuinfo = Path("/proc/cpuinfo").read_text()
+    first_cpu = cpuinfo.split("\n\n", 1)[0]
+    fields = {}
+    for line in first_cpu.splitlines():
+        key, separator, value = line.partition(":")
+        if separator:
+            fields[key.strip()] = value.strip()
+    signature = (fields.get("vendor_id"), fields.get("cpu family"), fields.get("model"))
+    return _CPU_MODELS.get(signature, "generic")
+
+
 def ratio(num, den):
     return num / den if den > 0 else None
 
@@ -30,13 +49,31 @@ def execution_metrics(instructions, cycles):
     }
 
 
-def _group_events(group, events):
+def miss_metrics(key, misses, accesses, instructions, *, rate_name=None):
+    """An unavailable access count still allows MPKI to be reported."""
+    return {
+        rate_name or f"{key}_miss_ratio": None if accesses is None else ratio(misses, accesses),
+        f"{key}_mpki": ratio(1000 * misses, instructions),
+    }
+
+
+def branch_metrics(instructions, cycles, branches, misses):
+    return {
+        **execution_metrics(instructions, cycles),
+        "branches": branches,
+        "branch_misses": misses,
+        "branch_mispredict_rate": ratio(misses, branches),
+        "branch_mpki": ratio(1000 * misses, instructions),
+    }
+
+
+def _group_events(group, events, catalog):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", group) or not events:
         raise ValueError(f"invalid or empty event group: {group}")
     if isinstance(events, Mapping):
         pairs = dict(events)
     elif isinstance(events, (list, tuple)):
-        pairs = {name: name for name in events}
+        pairs = {name: catalog[name] if catalog is not None else name for name in events}
     else:
         raise ValueError(f"event group {group} must be an ordered list or mapping")
     if len(pairs) != len(events):
@@ -60,14 +97,16 @@ class Profile:
 
     A group can be a list of perf event names or a mapping from output labels
     to raw codes (rNNN), named PMU expressions or matching symbolic names.
+    With a catalog, list entries resolve to selectors in the platform's event table.
     """
 
-    def __init__(self, name, groups, metrics, *, ipc_events=None):
+    def __init__(self, name, groups, metrics, *, catalog=None, ipc_events=None):
         if not name or not groups or not callable(metrics):
             raise ValueError("a profile requires a name, groups and a metrics function")
+        self.platform = None
         self.name = name
         self.metrics = metrics
-        self.groups = {key: _group_events(key, events) for key, events in groups.items()}
+        self.groups = {key: _group_events(key, events, catalog) for key, events in groups.items()}
         self.ipc_events = ipc_events
         if ipc_events:
             if len(ipc_events) != 2 or len(set(ipc_events)) != 2:
@@ -75,6 +114,10 @@ class Profile:
             for group, events in self.groups.items():
                 if not set(ipc_events) <= events.keys():
                     raise ValueError(f"missing IPC counters in group {group}")
+
+    @property
+    def identity(self):
+        return {"platform": self.platform, "profile": self.name}
 
     def group_ipc(self, counts):
         if not self.ipc_events:
@@ -94,48 +137,95 @@ class Profile:
         return "{" + ",".join(events) + "}:uD"
 
 
-def load_profile(source="auto", *, recorded=None):
-    """Select for this host, or by recorded name for an offline report.
+GENERIC_GROUPS = {
+    "core": ["cycles", "instructions", "branches", "branch-misses"],
+}
 
-    External Python code is only loaded when the caller explicitly opts in.
-    Never use a path obtained from an untrusted measurement log as code.
+
+def generic_metrics(counts):
+    instructions = counts["core", "instructions"]
+    mispredicted = counts["core", "branch-misses"]
+    return {
+        **execution_metrics(instructions, counts["core", "cycles"]),
+        "branch_mispredict_rate": ratio(mispredicted, counts["core", "branches"]),
+        "branch_mpki": ratio(1000 * mispredicted, instructions),
+    }
+
+
+TWO_COUNTER_GROUPS = {
+    "execution": ["cycles", "instructions"],
+    "branch": ["branches", "branch-misses"],
+}
+
+
+def two_counter_metrics(counts):
+    return {
+        **execution_metrics(counts["execution", "instructions"], counts["execution", "cycles"]),
+        "branch_mispredict_rate": ratio(
+            counts["branch", "branch-misses"], counts["branch", "branches"]
+        ),
+    }
+
+
+_PORTABLE = {
+    "generic": (GENERIC_GROUPS, generic_metrics),
+    "two_counters": (TWO_COUNTER_GROUPS, two_counter_metrics),
+}
+
+
+def load_profile(source=None, *, platform="auto", recorded=None):
+    """Resolve platform first, then select a profile for that platform.
+
+    Only explicit sources may execute a file. A recorded name is data.
     """
-    from .profiles import PROFILES, platform_id
+    from . import gnr, zen5
 
-    source = os.fspath(source)
-    if source == "auto":
-        source = recorded or platform_id(Path("/proc/cpuinfo").read_text())
-        if source not in PROFILES:
-            raise ValueError(f"unknown recorded profile {source!r}; supply its --profile FILE.py")
-    if source in PROFILES:
-        profile = PROFILES[source]
-    else:
-        profile = runpy.run_path(str(Path(source).expanduser())).get("PROFILE")
+    platforms = {"zen5": zen5, "gnr": gnr, "generic": None}
+    if platform == "auto" and recorded is None:
+        platform = platform_id()
+    if platform not in platforms:
+        raise ValueError(f"unknown PMU platform {platform!r}")
+
+    cpu = platforms[platform]
+    name = os.fspath(source) if source else recorded or "default"
+    if cpu and name in cpu.PROFILES:
+        groups, metrics = cpu.PROFILES[name]
+        profile = Profile(name, groups, metrics, catalog=cpu.EVENTS,
+                          ipc_events=(cpu.INSTRUCTIONS, cpu.CYCLES))
+    elif name in _PORTABLE:
+        profile = Profile(name, *_PORTABLE[name])
+    elif cpu is None and name == "default":
+        profile = Profile(name, GENERIC_GROUPS, generic_metrics)
+    elif source and name.endswith(".py"):
+        profile = runpy.run_path(str(Path(name).expanduser())).get("PROFILE")
         if not isinstance(profile, Profile):
-            raise ValueError(f"{source} must define PROFILE = Profile(...)")
-    if recorded and recorded != profile.name:
+            raise ValueError(f"{name} must define PROFILE = Profile(...)")
+    else:
+        raise ValueError(f"unknown profile {name!r} for {platform}; "
+                         "custom profiles require --profile FILE.py")
+    if recorded is not None and recorded != profile.name:
         raise ValueError(f"recorded profile {recorded!r} does not match {profile.name!r}")
+    profile.platform = platform
     return profile
 
 
 def command(argv, *, output, stdin=None, stdout=None, stderr=None,
-            append_stdout=False, append_stderr=False, profile=None,
-            perf=None, repeat=1):
+            append_stdout=False, append_stderr=False, platform=None, profile=None,
+            perf=None, repeat=None):
     """Build a shell-free argv, suitable for runspec and other schedulers."""
     if isinstance(argv, (str, bytes)) or not argv:
         raise ValueError("argv must be a nonempty sequence of arguments")
     script = Path(__file__).resolve().with_name("collect_pmu.py")
     args = [sys.executable, str(script), "--quiet", "--output", os.fspath(output)]
     for key, value in (("stdin", stdin), ("stdout", stdout), ("stderr", stderr),
-                       ("profile", profile), ("perf", perf)):
+                       ("platform", platform), ("profile", profile), ("perf", perf),
+                       ("repeat", repeat)):
         if value is not None:
             args.append(f"--{key}={value}")
     if append_stdout:
         args.append("--append-stdout")
     if append_stderr:
         args.append("--append-stderr")
-    if repeat != 1:
-        args.extend(["--repeat", str(repeat)])
     return [*args, "--", *argv]
 
 
@@ -218,8 +308,9 @@ def sum_counts(profile, raw):
     for row in raw:
         group, event = row["group"], row["event"]
         code = profile.groups.get(group, {}).get(event)
-        if (code is None or row.get("platform", profile.name) != profile.name
-                or row.get("raw", code) != code):
+        if (code is None or row.get("raw", code) != code
+                or row.get("platform", profile.platform) != profile.platform
+                or row.get("profile", profile.name) != profile.name):
             raise ValueError(f"unexpected event for {profile.name}: {group}/{event}")
         if "enabled_ns" in row or "running_ns" in row:
             ns = int(row.get("enabled_ns", 0))

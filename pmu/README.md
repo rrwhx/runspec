@@ -8,6 +8,8 @@
 
 ```bash
 ~/runspec/pmu/collect_pmu.py -o result --stdin input.txt --stdout output.txt --stderr errors.txt -- ./program arg1 arg2
+PMU_PROFILE=branch PMU_REPEAT=2 ~/runspec/pmu/collect_pmu.py -o branch -- ./program
+~/runspec/pmu/collect_pmu.py --platform auto --profile branch -o once -- ./program
 ~/runspec/pmu/collect_pmu.py --profile generic -o basic -- /bin/ls -l
 ~/runspec/pmu/collect_pmu.py --profile two_counters -o example -- /bin/ls -l
 ```
@@ -20,18 +22,35 @@
 - 每个事件组串行运行一次。`--repeat N` 可重复 N 轮，总执行次数为 N 乘以事件组数。只用于可重放的非交互命令。程序自行写入的文件、缓存和外部状态不会回滚。
 - 采集器沿用外部调度，不选核、不加锁、不记录核号。需要固定在同一核时可用 `taskset -c 24 ~/runspec/pmu/collect_pmu.py -- ./program`。
 
-## 平台配置与 Python 调用
+## 平台与采集方案
 
-默认 `--profile auto` 自动识别 CPU。也可通过 `--profile` 或 `PMU_PROFILE` 选择内置名称或可信的 Python 配置文件。
+先选平台（`platform`），再选该平台的采集方案（`profile`）。同一条命令可在 Zen 5 和 GNR 上运行。采集时命令行选项优先，其次是环境变量，最后是默认值。
 
-| 配置 | 自动匹配条件 | 每轮组数 | 指标 |
-|---|---|---:|---|
-| zen5 | AuthenticAMD，Family 26，Model 2 | 8 | instructions、cycles 和工作簿的 31 项 |
-| gnr | GenuineIntel，Family 6，Model 173 | 5 | instructions、cycles 和工作簿的 31 项 |
-| generic | 其他 CPU | 1 | instructions、cycles、ipc、branch_mispredict_rate、branch_mpki |
-| two_counters | 手动选择 | 2 | instructions、cycles、ipc、branch_mispredict_rate |
+| 命令行 | 环境变量 | 默认值 | 作用 |
+|---|---|---|---|
+| `--platform` | `PMU_PLATFORM` | `auto` | 自动识别 CPU，也可手动指定 `zen5`、`gnr`、`generic` |
+| `--profile` | `PMU_PROFILE` | `default` | 可选 `branch`、`generic`、`two_counters` 或可信的 Python 配置路径 |
+| `--repeat` | `PMU_REPEAT` | `1` | 每条输入命令的采集轮数，必须为正整数 |
+| `--perf` | `PMU_PERF` | 先找 `~/perf`，再查 `PATH` | perf 可执行文件 |
 
-Zen 5 的组号为 `1` 到 `8`，GNR 的组号为 `1` 到 `5`，平台由 `platform` 字段标识。同号组在两台机器上的用途可以不同。首轮第 1 组日志为 `001-1.perf`，在 Python 中用字符串组号访问计数，如 `counts["4", "l2_rqsts.rfo_miss"]`。通用配置和自定义配置保留各自的组名。
+| 平台 | 自动匹配条件 | `default` | `branch` |
+|---|---|---|---|
+| `zen5` | AuthenticAMD，Family 26，Model 2 | 8 组，33 项指标 | 1 组，7 项指标 |
+| `gnr` | GenuineIntel，Family 6，Model 173 | 5 组，33 项指标 | 1 组，7 项指标 |
+| `generic` | 其他 CPU | 1 组，5 项通用指标 | 未定义 |
+
+### branch
+
+只需运行一次程序就能同时测到四个计数。输出 `instructions`、`cycles`、`ipc`、`branches`、`branch_misses`、`branch_mispredict_rate`（误预测数除以退休分支数）和 `branch_mpki`（每千条退休指令的误预测数）。
+
+| 平台 | 退休分支 | 退休误预测分支 |
+|---|---|---|
+| Zen 5 | `ex_ret_brn` (`r00c2`) | `ex_ret_brn_misp` (`r00c3`) |
+| GNR | `br_inst_retired.all_branches` (`r00c4`) | `br_misp_retired.all_branches` (`r00c5`) |
+
+### default
+
+Zen 5 和 GNR 的默认方案输出指令数、周期数和工作簿中的 31 项指标。Zen 5 的组号为 `1` 到 `8`，GNR 的组号为 `1` 到 `5`，平台由 `platform` 字段标识。同号组在两台机器上的用途可以不同。首轮第 1 组日志为 `001-1.perf`，在 Python 中用字符串组号访问计数，如 `counts["4", "l2_rqsts.rfo_miss"]`。通用配置和自定义配置保留各自的组名。
 
 每组都测退休指令和核心周期。Zen 5 前两项为 `r00c0`、`r0076`，GNR 最后两项为 `r003c`、`r00c0`。GNR 第 1 组将 PMC0 专属事件放在首位，第 2、3、4 组的前四项都要求 PMC0–3，保持列表顺序。旧版分组日志不再适用，汇总时会核对 `result.json` 中的分组配置。
 
@@ -46,7 +65,9 @@ Zen 5 的组号为 `1` 到 `8`，GNR 的组号为 `1` 到 `5`，平台由 `platf
 | 7 | L3 供数来源估计 | — |
 | 8 | L2 读写和数据页表遍历 | — |
 
-generic 使用 Linux 的 cycles、instructions、branches、branch-misses。实际支持取决于目标 PMU、内核、权限及硬件计数器数量。若最多只能同时测两项，可用内置的 `two_counters`。仅在确认事件编码和计数器限制匹配时手动选择特定架构。
+`--profile generic` 在各平台均可使用，采集 Linux 的 cycles、instructions、branches、branch-misses。实际支持取决于目标 PMU、内核、权限及硬件计数器数量。若最多只能同时测两项，可用内置的 `two_counters`。仅在确认事件编码和计数器限制匹配时手动选择特定架构。
+
+## Python 调用与扩展
 
 在 `pmu/` 的上一级目录或将该目录添加到 `PYTHONPATH` 后调用库。每次采集在独立子进程内执行，调用者的 CPU 亲和性和子进程管理不变。
 
@@ -55,19 +76,22 @@ import csv
 import pmu
 
 result = pmu.collect(["/bin/cat"], output="sample", stdin="input.txt",
-                     stdout="output.txt", stderr="err.txt", profile="generic")
+                     stdout="output.txt", stderr="err.txt", profile="branch")
 print(result["metrics"]["ipc"])
 
 # 同一配置的多条命令，可把各次 raw.csv 的行放在一起计算。
+profile = pmu.load_profile(result["profile"], platform=result["platform"])
 with open("sample/raw.csv", newline="") as f:
-    events, metrics = pmu.summarize(pmu.load_profile("generic"), csv.DictReader(f))
+    events, metrics = pmu.summarize(profile, csv.DictReader(f))
 print(metrics)
 
 # 只生成 argv，不执行。
 args = pmu.command(["./program", "arg 1"], output="run-dir", stdin="input.txt")
 ```
 
-新增平台时可将下面的示例保存到自己的 `example.py`，通过 `--profile /path/to/example.py` 加载。
+内置方案按平台放在 [zen5.py](zen5.py) 和 [gnr.py](gnr.py)。每个平台的 `EVENTS` 只定义一次事件名与编码。为现有平台增加方案时，参考 `BRANCH_GROUPS` 按顺序选取事件，实现指标函数，再把二者登记到该平台的 `PROFILES`。其他平台无需同步增加同名方案。新平台的自动识别和注册在 [__init__.py](__init__.py) 中。
+
+临时方案也可以独立保存为 `example.py`，通过 `--profile /path/to/example.py` 或 `PMU_PROFILE=/path/to/example.py` 加载。
 
 ```python
 from pmu import Profile, execution_metrics, ratio
@@ -81,7 +105,7 @@ def metrics(counts):
     }
 
 
-PROFILE = Profile("my_cpu", {
+PROFILE = Profile("my_events", {
     "execution": ["cycles", "instructions"],
     "branch": ["branches", "branch-misses"],
 }, metrics)
@@ -91,7 +115,7 @@ PROFILE = Profile("my_cpu", {
 
 ## 接入 runspec.py
 
-两种方式任选一种。使用 runspec.py 的命令回调，无需修改调度器。`--cmd-script` 直接指定 `collect_pmu.py` 文件。
+两种回调都继承以上四个采集环境变量。例如在 Bash 中用 `PMU_PROFILE=branch PMU_REPEAT=2 ~/runspec/runspec.py ...` 只采集分支方案，每条命令测两次。以下示例省略这两个变量时采用默认方案，每条命令采集一轮。输入、输出和日志路径由 runspec 逐条指定。
 
 ### 方式一，使用 --cmd-script
 
@@ -143,7 +167,7 @@ export OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1
 
 每个输入命令独占 `<ctx.log>.pmu/`。采集器当场解析、校验各组 `.perf`，写出 `raw.csv` 和 `metrics.csv`，最后生成 `result.json` 标记成功。完成后可将 `.perf` 单独归档。
 
-`~/runspec/pmu/collect_pmu.py --report LOGDIR` 只从各命令的 `raw.csv` 取计数，按 `result.json` 核对平台、分组和采集轮数。组内 IPC 和指标全部重算，不读取 `.perf` 或 `metrics.csv`。缺少 `raw.csv`、缺项、重复记录和计时异常都会报错。自定义方案请指定相同的 `--profile FILE.py`。
+`~/runspec/pmu/collect_pmu.py --report LOGDIR` 只从各命令的 `raw.csv` 取计数，按 `result.json` 核对平台、方案、分组和采集轮数。`result.json` 和各份 CSV 都记录 `platform` 与 `profile`。汇总忽略当前机器的 CPU 和采集环境变量，拒绝混合不同平台或方案的结果。组内 IPC 和指标全部重算，不读取 `.perf` 或 `metrics.csv`。缺少 `raw.csv`、缺项、重复记录和计时异常都会报错。自定义方案请指定相同的 `--profile FILE.py`。
 
 汇总器优先使用 runspec 同名 `.json` 清单核对输入命令和轮次，缺少顶层清单时使用 `run_NNN/result.json`。所有清单都缺失时，仍可按标准 `.pmu` 目录名汇总，但无法发现已丢失的整个命令目录。默认写入 `LOGDIR/summary/`，可用 `-o` 指定独立的汇总目录。标准输出为 benchmark 指标 CSV。
 
