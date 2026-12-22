@@ -14,8 +14,7 @@ Two ways to use this module:
                       exe="/path/to/exes",
                       benchmark="505",
                       size="test",
-                      cmd_prefix="qemu-riscv64 -plugin foo -D %s -- ",
-                      intfp=True).run()
+                      cmd_prefix="qemu-riscv64 -plugin foo -D %s -- ").run()
       for b in result["benchmarks"]:
           print(b["name"], b["logs"])
 
@@ -46,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import List, Optional, Union
 
@@ -135,24 +135,9 @@ def _detect_ext(spec_dir):
     return {n[:-len(".0000")].split("_", maxsplit=3)[-1] for n in names}
 
 
-def _matches(query, candidate, substring=False):
-    """Strict-by-default benchmark name match.
-
-    Exact, prefix (``525.x264`` -> ``525.x264_r``), or numeric id alone
-    (``505`` -> ``505.mcf_r``). ``substring=True`` restores the legacy
-    behaviour where ``505`` would also match ``500.perlbench_r`` etc.
-    """
-    if substring:
-        return query in candidate
-    if query == candidate:
-        return True
-    if candidate.startswith(query + ".") or candidate.startswith(query + "_"):
-        return True
-    if query.isdigit():
-        m = re.match(r"^(\d+)\.", candidate)
-        if m and m.group(1) == query:
-            return True
-    return False
+def _matches(query, candidate):
+    """Match a full name or glob, a numeric ID, or a prefix such as 525.x264."""
+    return candidate.startswith((query + ".", query + "_")) or fnmatchcase(candidate, query)
 
 
 @dataclass
@@ -362,8 +347,8 @@ def _json_safe(obj):
 class Runner:
     """Reusable SPEC CPU runner.
 
-    Constructor params mirror the CLI flags; ``pre_argv`` is also available
-    for library callers. ``run()`` returns
+    Constructor params mirror the CLI flags. Library callers can also pass
+    a function as ``cmd_builder``. ``run()`` returns
     a dict with the timing CSV path, JSON path, and per-benchmark records;
     the same content is written to ``<log_dir>.json`` next to ``<log_dir>.csv``.
     It returns an exit_code instead of exiting the calling process.
@@ -375,13 +360,11 @@ class Runner:
     Use slimit=-1 to leave limits unchanged; dry runs never change them. Benchmark
     commands run in their benchmark directories without changing the caller's cwd.
 
-    cmd_eval and cmd_script build complete commands from a CommandContext.
-    Both execute trusted Python even in dry runs. Return a list for direct
-    execution, a string for the shell, or a Command for explicit host I/O.
-
-    For wrappers: prefer ``pre_argv=["qemu", ..., "-D", "{log}", "--"]`` over
-    ``cmd_prefix="qemu ... -D %s --"`` — list form avoids shell-quoting bugs.
-    Either way, each benchmark's resolved log paths come back in
+    cmd_builder, cmd_eval and cmd_script build commands from a CommandContext,
+    including in dry runs. Return a list for direct execution, a string for
+    the shell, or a Command for explicit host I/O. For example:
+    ``cmd_builder=lambda ctx: ctx.inherit(["env", "RUN_LOG=" + ctx.log, *ctx.argv])``.
+    Each benchmark's resolved log paths come back in
     ``result["benchmarks"][i]["logs"]`` so callers no longer need to glob.
     """
 
@@ -400,24 +383,24 @@ class Runner:
                  verbose=False,
                  intfp=True,
                  cmd_prefix="",
-                 pre_argv=None,
+                 cmd_builder=None,
                  cmd_eval=None,
                  cmd_script=None,
                  title="test_title",
                  stamp="time",
                  result_dir=None,
                  copy_exe=True,
-                 dup_exe=False,
                  slimit=2048,
-                 match_substring=False,
                  timeout=None,
                  repeat=1):
         if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
             raise ValueError("repeat must be a positive integer")
-        if sum((bool(cmd_prefix), pre_argv is not None,
+        if sum((bool(cmd_prefix), cmd_builder is not None,
                 cmd_eval is not None, cmd_script is not None)) > 1:
-            raise ValueError("cmd_prefix, pre_argv, cmd_eval and cmd_script are mutually exclusive")
-        self._builder = _load_builder(cmd_eval, cmd_script)
+            raise ValueError("cmd_prefix, cmd_builder, cmd_eval and cmd_script are mutually exclusive")
+        if cmd_builder is not None and not callable(cmd_builder):
+            raise TypeError("cmd_builder must be callable")
+        self._builder = cmd_builder if cmd_builder is not None else _load_builder(cmd_eval, cmd_script)
         self._iteration = 1
         self.repeat = repeat
         self.spec_dir = os.path.abspath(dir)
@@ -433,12 +416,9 @@ class Runner:
         self.verbose = verbose
         self.intfp = intfp
         self.cmd_prefix = cmd_prefix
-        self.pre_argv = list(pre_argv) if pre_argv else None
         self.title = title
         self.copy_exe = copy_exe
-        self.dup_exe = dup_exe
         self.slimit = slimit
-        self.match_substring = match_substring
         self.timeout = timeout
 
         if self.dry_run:
@@ -506,13 +486,7 @@ class Runner:
     # ------------------------------------------------------------------ helpers
 
     def _cmd_uses_log_dir(self):
-        if self._builder is not None or "%s" in self.cmd_prefix:
-            return True
-        if self.pre_argv and any("{log}" in a for a in self.pre_argv):
-            return True
-        if self.redirect_stderr:
-            return True
-        return False
+        return self._builder is not None or "%s" in self.cmd_prefix or self.redirect_stderr
 
     def _apply_slimit(self):
         if self.dry_run or self.slimit < 0:
@@ -609,18 +583,15 @@ class Runner:
         return "./" + os.path.basename(path)
 
     def _make_command(self, ctx, raw):
-        if self._builder is not None:
-            result = self._builder(ctx)
-            command = result if isinstance(result, Command) else Command(result)
-        elif self.pre_argv is not None:
-            prefix = [a.replace("{log}", ctx.log) for a in self.pre_argv]
-            command = ctx.inherit(prefix + ctx.argv)
-        else:
+        if self._builder is None:
             # Preserve where redirections bind in existing shell pipelines.
             prefix = self.cmd_prefix.replace("%s", ctx.log)
             if self.redirect_stderr:
                 ctx = replace(ctx, stderr=ctx.log + ".stderr", append_stderr=False)
             return Command(" ".join(filter(None, (prefix, raw, ctx.redirect))))
+
+        result = self._builder(ctx)
+        command = result if isinstance(result, Command) else Command(result)
         if self.redirect_stderr:
             command = replace(command, stderr=ctx.log + ".stderr", append_stderr=False)
         return command
@@ -628,8 +599,7 @@ class Runner:
     def _build_cmds(self, benchmark, speccmds_filename):
         cwd = os.path.abspath(os.path.dirname(speccmds_filename))
         # Older suites can contain literal shell syntax in the command body.
-        parse_redirects = (self._builder is not None or self.pre_argv is not None
-                           or self.spec in ("2017", "2026"))
+        parse_redirects = self._builder is not None or self.spec in ("2017", "2026")
         cmds, logs = [], []
         with open(speccmds_filename) as source:
             for lineno, line in enumerate(source, 1):
@@ -646,9 +616,6 @@ class Runner:
                     if self.exe_dir:
                         argv[0] = self._resolve_exe(argv[0], cwd)
                         raw = shlex.join(argv)
-                    if self.dup_exe:
-                        argv.insert(0, argv[0])
-                        raw = shlex.quote(argv[0]) + " " + raw
                     ctx = CommandContext(
                         exe=argv[0], args=argv[1:], log=logfile, cwd=cwd, benchmark=benchmark,
                         index=index, spec=self.spec, size=self.size, tune=self.tune,
@@ -690,8 +657,7 @@ class Runner:
             if tok in keywords:
                 add(keywords[tok])
                 continue
-            add([b for b in self.CINT + self.CFP
-                 if _matches(tok, b, substring=self.match_substring)])
+            add(b for b in self.CINT + self.CFP if _matches(tok, b))
         return selected
 
     # ------------------------------------------------------------------ run
@@ -1058,16 +1024,59 @@ class Runner:
 
 # --------------------------------------------------------------------- CLI
 
+_CMD_EVAL_HELP = """\
+--cmd-eval examples
+  Run from a prepared SPEC directory or add --dir /path/to/spec.
+  Use -n to preview commands. Python expressions still run during preview.
+  Replace wrapper, simulator and config.py with your own tools.
+
+  # Run perf and keep the benchmark's original stdin, stdout and stderr.
+  ./runspec.py -n --cmd-eval 'inherit(["perf", "stat", "-o", log, "--", *argv])'
+
+  # Pass the executable to the wrapper and repeat it as argv[0].
+  ./runspec.py -n --cmd-eval 'inherit(["wrapper", "--", exe, *argv])'
+
+  # Pass the program, arguments and optional I/O files as separate options.
+  # The receiver must parse --options using shell quoting (e.g. shlex.split).
+  ./runspec.py -n --cmd-eval '[
+      "simulator", "--outdir", log, "config.py",
+      opt("--cmd", exe), opt("--options", shlex.join(args)),
+      opt("--input", stdin), opt("--output", stdout), opt("--errout", stderr),
+  ]'
+
+  # Wrap only selected benchmarks. Keep the others running normally.
+  ./runspec.py -n --cmd-eval 'inherit(
+      ["wrapper", *argv] if "gcc" in benchmark else argv
+  )'
+
+  # Keep SPEC input and save stdout and stderr next to each command's log.
+  ./runspec.py -n --cmd-eval 'Command(
+      argv, stdin=stdin, stdout=log + ".out", stderr=log + ".err"
+  )'
+
+  # Return shell text with quoted arguments and the original redirections.
+  ./runspec.py -n --cmd-eval 'f"exec {shlex.join(argv)} {redirect}"'
+
+  argv = [exe, *args]. Use *argv to preserve spaces and empty arguments.
+  Missing streams are None. opt("--name", value) emits --name=value
+  or skips the option when value is None or an empty string.
+  Plain lists and strings use the parent streams unless redirected explicitly.
+  You can also use ctx, cwd, benchmark, index, iteration, spec, size, tune,
+  ext, log, os, Path and shlex. For longer expressions use --cmd-script FILE.
+"""
+
+
 def _make_parser():
     p = argparse.ArgumentParser(
         description=("Run spec cpu with prefix(none, qemu, perf, pin, dynamorio, strace, time), get log or performance,\n"
                      "Spec run directory should be prepared carefully,\n"
                      "Run test, train and ref in spec directory(00), or just -a setup(06,17,26), "),
-        formatter_class=argparse.RawTextHelpFormatter)
+        formatter_class=argparse.RawTextHelpFormatter,
+        epilog=_CMD_EVAL_HELP)
     p.add_argument('-i', '--size', default="test",
                    choices=['test', 'train', 'ref'])
     p.add_argument('-b', '--benchmark', default="all",
-                   help="benchmark selection, all/int/fp, comma separated items")
+                   help="comma-separated groups, IDs, names or quoted globs, e.g. '500,*gcc*'")
     p.add_argument('-T', '--tune', default="base", choices=['base', 'peak'])
     p.add_argument('--ext', default="", help="auto probe, need not set")
     p.add_argument('--suffix', default="", help="suffix of output file")
@@ -1082,44 +1091,38 @@ def _make_parser():
                    help="build and print commands without launching them")
     p.add_argument('-v', '--verbose', action='store_true',
                    help="Print cmd before exec cmd")
-    p.add_argument('--intfp', dest='intfp', action='store_true', default=True,
-                   help="intfp prefix (default: on; use --no-intfp to disable)")
     p.add_argument('--no-intfp', dest='intfp', action='store_false',
-                   help="disable intfp prefix")
+                   help="omit the default int_ or xfp_ prefix from log names")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument('-c', '--cmd-prefix', '--cmd_prefix', default='',
+    mode.add_argument('-c', '--cmd-prefix', default='',
                       help='shell prefix before the SPEC command, %%s for the log path')
     mode.add_argument('--cmd-eval', metavar='EXPR',
-                      help='trusted Python expression returning argv, shell text or Command '
-                           '(also evaluated in dry runs)')
+                      help='trusted Python expression returning argv, shell text or Command\n'
+                           'evaluated even with -n (see examples below)')
     mode.add_argument('--cmd-script', metavar='FILE',
                       help='trusted Python file defining build(ctx) (also called in dry runs)')
     p.add_argument('--title', default="test_title")
     p.add_argument('--stamp', default="time")
     p.add_argument('--result_dir',
                    default=os.path.expanduser('~') + '/runspec_result',
-                   help="location of cmd_prefix logs, defaults to ~/runspec_result")
+                   help="location of command logs, defaults to ~/runspec_result")
     p.add_argument('--dir', default=".")
     p.add_argument('--exe', default="", help="spec cpu exe dir")
     p.add_argument('--no_copy_exe', action="store_true",
                    help="do not copy exe to run dir (default: copy when --exe is used)")
-    p.add_argument('--dup_exe', action='store_true',
-                   help="dup argv[0], used for some bt")
     p.add_argument('--slimit', type=int, default=2048,
                    help="stack soft limit in MiB (default: 2048); -1 keeps current limits, "
                         "0 requests the hard limit; capped by the hard limit. "
                         "If the OS rejects the change, warn and keep current limits. Ignored in dry runs.")
     p.add_argument('--timeout', type=float, default=None,
                    help="max seconds per command; on timeout the process group is killed (rc=124). default: unlimited")
-    p.add_argument('--match-substring', dest='match_substring',
-                   action='store_true',
-                   help="legacy substring match for -b (default: exact / prefix / numeric-id)")
     return p
 
 
 def _cli():
     args = _make_parser().parse_args()
-    print(args, file=sys.stderr)
+    if args.verbose:
+        print(args, file=sys.stderr)
     try:
         runner = Runner(
             dir=args.dir, exe=args.exe, benchmark=args.benchmark,
@@ -1131,9 +1134,7 @@ def _cli():
             cmd_eval=args.cmd_eval, cmd_script=args.cmd_script,
             title=args.title, stamp=args.stamp,
             result_dir=args.result_dir, copy_exe=not args.no_copy_exe,
-            dup_exe=args.dup_exe, slimit=args.slimit,
-            match_substring=args.match_substring, timeout=args.timeout,
-            repeat=args.repeat,
+            slimit=args.slimit, timeout=args.timeout, repeat=args.repeat,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         print(str(e), file=sys.stderr)

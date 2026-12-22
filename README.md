@@ -290,7 +290,7 @@ rm -rf benchspec/CPU/*/run/
 ## 使用
 
 ```bash
-usage: runspec.py [-h] [-i {test,train,ref,refrate}] [-b BENCHMARK] [-T {base,peak}] [--ext EXT] [--suffix SUFFIX] [-t THREADS] [-l] [-n] [-v] [--intfp] [-c CMD_PREFIX | --cmd-eval EXPR | --cmd-script FILE] [--title TITLE]
+usage: runspec.py [-h] [-i {test,train,ref}] [-b BENCHMARK] [-T {base,peak}] [--ext EXT] [--suffix SUFFIX] [-t THREADS] [-l] [-n] [-v] [--no-intfp] [-c CMD_PREFIX | --cmd-eval EXPR | --cmd-script FILE] [--title TITLE]
                   [--stamp STAMP] [--result_dir RESULT_DIR] [--dir DIR] [--slimit SLIMIT] [--repeat REPEAT]
 
 Run spec cpu with prefix(none, qemu, perf, pin, dynamorio, strace, time), get log or performance,
@@ -299,9 +299,9 @@ Run test, train and ref in spec directory(00), or just -a setup(06,17),
 
 options:
   -h, --help            show this help message and exit
-  -i {test,train,ref,refrate}, --size {test,train,ref,refrate}
+  -i {test,train,ref}, --size {test,train,ref}
   -b BENCHMARK, --benchmark BENCHMARK
-                        benchmark selection, all/int/fp, comma separated items
+                        按组、编号、名称或通配符筛选，多项用逗号分隔
   -T {base,peak}, --tune {base,peak}
   --ext EXT             auto probe, need not set
   --suffix SUFFIX       suffix of output file
@@ -311,8 +311,8 @@ options:
   -l, --loose           ignore errors
   -n, --dry_run         Don't actually run any cmd; just print them.
   -v, --verbose         Print cmd before exec cmd
-  --intfp               intfp prefix
-  -c CMD_PREFIX, --cmd-prefix CMD_PREFIX, --cmd_prefix CMD_PREFIX
+  --no-intfp            去掉日志文件名默认的 int_ 或 xfp_ 前缀
+  -c CMD_PREFIX, --cmd-prefix CMD_PREFIX
                         Shell 命令前缀，%s 替换为当前子命令的日志路径
   --cmd-eval EXPR       用 Python 表达式生成完整命令
   --cmd-script FILE     用 Python 脚本中的 build(ctx) 生成完整命令
@@ -320,10 +320,14 @@ options:
   --title TITLE
   --stamp STAMP
   --result_dir RESULT_DIR
-                        location of cmd_prefix logs, defaults to ~/runspec_result
+                        location of command logs, defaults to ~/runspec_result
   --dir DIR
   --slimit SLIMIT       栈软限制（MiB），默认 2048；-1 不修改，0 请求硬上限；系统拒绝时提示并保留现状
 ```
+
+`-b` 支持组名（如 `int`、`fp`、`all`）、编号、完整名称以及以 `.` 或 `_` 为边界的前缀。
+通配符 `*`、`?`、`[...]` 按完整 benchmark 名称匹配，区分大小写。模式需加引号，
+例如 `-b '*gcc*'` 选取名称中包含 `gcc` 的项目，`-b '500,505,*gcc*'` 合并多个选择并去重。
 
 ### 自定义执行命令
 
@@ -337,6 +341,9 @@ options:
 
 # 传递完整参数数组，用 inherit() 沿用三路重定向
 ./runspec.py -n --cmd-eval 'inherit(["env", f"BENCH={benchmark}", *argv])'
+
+# 外层工具需要单独指定可执行文件，同时保留完整 argv
+./runspec.py -n --cmd-eval 'inherit(["wrapper", "--", exe, *argv])'
 
 # 由外层工具接收文件选项，缺少某一路时自动省略该选项
 ./runspec.py -n --cmd-eval '
@@ -372,7 +379,7 @@ def build(ctx: CommandContext):
 
 | 字段 | 含义 |
 | --- | --- |
-| `exe`、`args`、`argv` | 替换后的可执行文件、参数列表、包含文件名的完整列表。已应用 `--exe` 和 `--dup_exe` |
+| `exe`、`args`、`argv` | 应用 `--exe` 后的可执行文件、程序参数列表和完整的 `[exe, *args]` |
 | `stdin`、`stdout`、`stderr` | SPEC 指定的文件名，缺失为 `None`，相对路径以 benchmark 工作目录为准 |
 | `append_stdout`、`append_stderr` | 仅由尾部 `>>` 或 `2>>` 指定输出时，继承重定向会保留追加写入 |
 | `log`、`cwd` | 当前命令的日志路径和工作目录，均为绝对路径 |
@@ -392,8 +399,9 @@ Python 构建器返回完整命令，runspec 不再追加程序名或参数。
 - `--redirect_stderr` 覆盖外层命令的错误文件，原始的 `ctx.stderr` 仍可作为参数传给外层工具。
   构建函数本身在启动 runspec 的目录中执行，读取 benchmark 文件时可用 `Path(ctx.cwd)` 定位。
 
-作为库使用时传入 `Runner(cmd_eval=...)` 或 `Runner(cmd_script=...)`。
-这两个参数与 `cmd_prefix` 和 `pre_argv` 互斥。报告中的 `cmds` 仍为可读的命令字符串列表。
+作为库使用时，可直接传入接收 `CommandContext` 的函数。
+`cmd_builder`、`cmd_prefix`、`cmd_eval` 和 `cmd_script` 四个参数互斥。
+报告中的 `cmds` 仍为可读的命令字符串列表。
 
 ### 多轮测试与 CSV 输出
 
@@ -451,7 +459,11 @@ benchmark 不写入兼容 CSV。默认遇错停止，后续轮次留空；`--loo
 ```python
 from runspec import Runner
 
-runner = Runner(dir="/path/to/spec", benchmark="int", repeat=3, slimit=-1)
+def build(ctx):
+    return ctx.inherit(["env", f"RUN_LOG={ctx.log}", *ctx.argv])
+
+
+runner = Runner(dir="/path/to/spec", benchmark="int", repeat=3, slimit=-1, cmd_builder=build)
 result = runner.run()
 print(result["exit_code"], result["csv_path"], result["detail_csv_path"])
 ```
@@ -478,7 +490,7 @@ benchmark 子进程使用各自的工作目录，调用进程的当前目录保�
 ```bash
 ./runspec.py -i ref -b all -t 4 \
     --dir /2t/SPEC/SPEC2006/lxy/spec2006_x64_avx2/ \
-    --cmd_prefix "/usr/bin/time -f %%M -o %s " \
+    --cmd-prefix '/usr/bin/time -f %M -o "%s"' \
     --title physical_memory_usage
 ```
 
@@ -505,7 +517,7 @@ grep -r . . | sort
 ```bash
 ./runspec.py -i ref -b int \
     --dir /2t/SPEC/SPEC2006/lxy/spec2006_x64_avx2/ \
-    --cmd_prefix "qemu-x86_64 -- " \
+    --cmd-prefix "qemu-x86_64 --" \
     --title qemu_log
 ```
 
@@ -521,7 +533,7 @@ grep -r . . | sort
 ```bash
 ./runspec.py -i ref -b int \
     --dir /2t/SPEC/SPEC2006/lxy/spec2006_x64_avx2/ \
-    --cmd_prefix "taskset -c 8 perf record -F 100 -e instructions -o %s --  " \
+    --cmd-prefix 'taskset -c 8 perf record -F 100 -e instructions -o "%s" --' \
     --title perf_record_instructions
 ```
 

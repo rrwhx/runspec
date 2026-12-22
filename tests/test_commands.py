@@ -72,7 +72,7 @@ class CommandTest(unittest.TestCase):
             """< "input file" > "output file" 2>> "error file"\n"""
         )
         (self.work / "input file").write_text("hello\n")
-        for options in [("-c", "env"), ("--cmd_prefix", "env"), ("--cmd-prefix", "env"),
+        for options in [("-c", "env"), ("--cmd-prefix", "env"),
                         ("--cmd-eval", "inherit(argv)"),
                         ("--cmd-eval", "shlex.join(argv) + ' ' + redirect")]:
             with self.subTest(options=options):
@@ -149,13 +149,25 @@ def build(ctx):
         exe.write_text("unused")
         self.script.write_text("""
 def build(ctx):
-    assert ctx.argv == ["./prog_base.new", "./prog_base.new", "quoted arg"]
-    return ctx.inherit(["touch", "marker"])
+    assert ctx.args == ["quoted arg"]
+    return ctx.inherit(["wrapper", ctx.exe, *ctx.argv])
 """)
-        result = self.run_cli("-n", "--exe", str(self.root), "--dup_exe",
-                              "--cmd-script", str(self.script))
-        self.assertIn("touch marker 1>file", result.stdout)
+        result = self.run_cli("-n", "--exe", str(self.root), "--cmd-script", str(self.script))
+        self.assertIn("wrapper ./prog_base.new ./prog_base.new 'quoted arg' 1>file", result.stdout)
         self.assertEqual(list(self.work.iterdir()), [self.spec])
+
+    def test_benchmark_globs_and_log_prefix(self):
+        self.spec.write_text("true\n")
+        result = self.run_cli("-b", "500,*perl*,500.perlbench", "-c", 'env LOG="%s"')
+        self.assertNotIn("Namespace(", result.stderr)
+        benches = self.report()["benchmarks"]
+        self.assertEqual([b["name"] for b in benches], ["500.perlbench_r"])
+        self.assertEqual(Path(benches[0]["logs"][0]).name, "int_500.perlbench_r_1")
+
+        self.run_cli("-b", "5??.perlbench_[rx]", "--no-intfp")
+        log = self.report()["benchmarks"][0]["logs"][0]
+        self.assertEqual(Path(log).name, "500.perlbench_r_1")
+        self.run_cli("-b", "perl", success=False)
 
     def test_builder_errors(self):
         self.spec.write_text("# heading\nexample\n")
@@ -186,14 +198,19 @@ def build(ctx):
         self.assertEqual(bench["cmds"], ["./does-not-exist", "touch next"])
         self.assertTrue((self.work / "next").exists())
 
-    def test_library_pre_argv_and_builder_exclusion(self):
+    def test_library_callable_builder_and_exclusion(self):
         from runspec import Runner
 
         self.spec.write_text("-o output sh -c 'echo \"$LOG_PATH\"'\n")
-        options = dict(dir=self.root, result_dir=self.results, slimit=-1,
-                       pre_argv=["env", "LOG_PATH={log}"])
-        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
-            Runner(**options, cmd_eval="argv")
+        def build(ctx):
+            return ctx.inherit(["env", f"LOG_PATH={ctx.log}", *ctx.argv])
+
+        options = dict(dir=self.root, result_dir=self.results, slimit=-1, cmd_builder=build)
+        for other in (dict(cmd_eval="argv"), dict(cmd_script="script.py"), dict(cmd_prefix="env")):
+            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                Runner(**options, **other)
+        with self.assertRaisesRegex(TypeError, "callable"):
+            Runner(dir=self.root, cmd_builder="not a function")
         result = Runner(**options).run_single("500.perlbench_r")
         self.assertEqual(result["exit_code"], 0)
         self.assertEqual((self.work / "output").read_text().strip(), result["logs"][0])
