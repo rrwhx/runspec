@@ -207,8 +207,10 @@ class Runner:
     It returns an exit_code instead of exiting the calling process.
 
     Construction validates the SPEC tree and prepares output directories.
-    Running prints results, writes reports, and applies slimit to the calling
-    process (use slimit=-1 to leave its stack limit unchanged). Benchmark
+    Running prints results, writes reports, and attempts to apply slimit to
+    the calling process's soft stack limit, preserving its hard limit. If
+    the OS refuses the change, the current limit is retained with a warning.
+    Use slimit=-1 to leave limits unchanged; dry runs never change them. Benchmark
     commands change directory in child shells, not in the calling process.
 
     For wrappers: prefer ``pre_argv=["qemu", ..., "-D", "{log}", "--"]`` over
@@ -340,11 +342,43 @@ class Runner:
         return False
 
     def _apply_slimit(self):
-        if self.slimit == 0:
-            resource.setrlimit(resource.RLIMIT_STACK, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
-        elif self.slimit > 0:
-            n = self.slimit << 20
-            resource.setrlimit(resource.RLIMIT_STACK, (n, n))
+        if self.dry_run or self.slimit < 0:
+            return
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        infinity = resource.RLIM_INFINITY
+        requested = infinity if self.slimit == 0 else self.slimit << 20
+        target = requested
+        if hard != infinity and (requested == infinity or requested > hard):
+            target = hard
+
+        def describe(limit):
+            return "unlimited" if limit == infinity else f"{limit / (1 << 20):g} MiB"
+
+        if target != soft:
+            try:
+                # Never lower the hard limit: a later Runner invocation may
+                # need to raise the soft limit again in the same process.
+                resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
+            except (ValueError, OSError) as exc:
+                # Some macOS Python builds reject even setting the old limits
+                # back unchanged. A finite hard limit does not imply that the
+                # running executable's stack mapping can be resized.
+                print(
+                    f"[!] Cannot set stack soft limit to {describe(target)} "
+                    f"(requested {describe(requested)}): {exc}. "
+                    f"Keeping current soft limit {describe(soft)} and hard limit "
+                    f"{describe(hard)}; use --slimit -1 to skip stack-limit changes.",
+                    file=sys.stderr,
+                )
+                return
+
+        if target != requested:
+            print(
+                f"[!] Requested stack limit {describe(requested)} exceeds the hard limit; "
+                f"using {describe(target)} without changing the hard limit.",
+                file=sys.stderr,
+            )
 
     def _dir_prefix(self, benchmark):
         if self.spec == "2000":
@@ -902,7 +936,9 @@ def _make_parser():
     p.add_argument('--dup_exe', action='store_true',
                    help="dup argv[0], used for some bt")
     p.add_argument('--slimit', type=int, default=2048,
-                   help="The limit of the stack size, 0 ulimited, or a number(MB), default: 2048MB")
+                   help="stack soft limit in MiB (default: 2048); -1 keeps current limits, "
+                        "0 requests the hard limit; capped by the hard limit. "
+                        "If the OS rejects the change, warn and keep current limits. Ignored in dry runs.")
     p.add_argument('--timeout', type=float, default=None,
                    help="max seconds per command; on timeout the process group is killed (rc=124). default: unlimited")
     p.add_argument('--match-substring', dest='match_substring',

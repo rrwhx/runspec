@@ -319,7 +319,7 @@ options:
   --result_dir RESULT_DIR
                         location of cmd_prefix logs, defaults to ~/runspec_result
   --dir DIR
-  --slimit SLIMIT       The limit of the stack size, 0 ulimited, or a number(MB), default: not modified
+  --slimit SLIMIT       栈软限制（MiB），默认 2048；-1 不修改，0 请求硬上限；系统拒绝时提示并保留现状
 ```
 
 ### 多轮测试与 CSV 输出
@@ -388,7 +388,12 @@ print(result["exit_code"], result["csv_path"], result["detail_csv_path"])
 子类可以继续覆写该方法。
 
 初始化会校验 SPEC 目录并准备输出目录，运行会打印结果并写入报告。
-`slimit` 沿用原有的进程级 stack limit 设置；传入 `slimit=-1` 可保持调用进程的限制不变。
+`slimit` 只尝试设置调用进程的栈软限制，始终保留硬上限；超过硬上限时按上限设置并提示。
+传入 `slimit=-1` 或使用 dry run 可保持限制不变；`slimit=0` 请求现有硬上限，
+只有硬上限本身是 unlimited 时才会请求无限栈。
+部分 macOS Python 构建不允许在运行时调整栈，即使重新设置原值也可能失败。
+遇到系统拒绝时会输出警告并使用原限制继续运行，不会把未生效的请求当作设置成功。
+这不会增加实际可用的栈空间；如果 benchmark 本身需要更大的栈，仍需单独解决其运行环境限制。
 benchmark 命令在子 shell 中切换工作目录，调用进程的当前目录保持不变。
 配置错误通过异常报告，benchmark 失败记录在返回结果中，报告写入失败可能抛出 `OSError`。
 返回记录保留原有的非有限浮点值表示，写入 JSON 时转换为 `null`。
