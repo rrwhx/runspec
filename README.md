@@ -290,7 +290,7 @@ rm -rf benchspec/CPU/*/run/
 ## 使用
 
 ```bash
-usage: runspec.py [-h] [-i {test,train,ref,refrate}] [-b BENCHMARK] [-T {base,peak}] [--ext EXT] [--suffix SUFFIX] [-t THREADS] [-l] [-n] [-v] [--intfp] [-c CMD_PREFIX] [--title TITLE]
+usage: runspec.py [-h] [-i {test,train,ref,refrate}] [-b BENCHMARK] [-T {base,peak}] [--ext EXT] [--suffix SUFFIX] [-t THREADS] [-l] [-n] [-v] [--intfp] [-c CMD_PREFIX | --cmd-eval EXPR | --cmd-script FILE] [--title TITLE]
                   [--stamp STAMP] [--result_dir RESULT_DIR] [--dir DIR] [--slimit SLIMIT] [--repeat REPEAT]
 
 Run spec cpu with prefix(none, qemu, perf, pin, dynamorio, strace, time), get log or performance,
@@ -312,8 +312,11 @@ options:
   -n, --dry_run         Don't actually run any cmd; just print them.
   -v, --verbose         Print cmd before exec cmd
   --intfp               intfp prefix
-  -c CMD_PREFIX, --cmd_prefix CMD_PREFIX
-                        cmd prefix before real cmd, %s for output, eg: -c "perf stat -o %s "
+  -c CMD_PREFIX, --cmd-prefix CMD_PREFIX, --cmd_prefix CMD_PREFIX
+                        Shell 命令前缀，%s 替换为当前子命令的日志路径
+  --cmd-eval EXPR       用 Python 表达式生成完整命令
+  --cmd-script FILE     用 Python 脚本中的 build(ctx) 生成完整命令
+  --redirect_stderr     将外层命令的 stderr 写入 <log>.stderr
   --title TITLE
   --stamp STAMP
   --result_dir RESULT_DIR
@@ -321,6 +324,76 @@ options:
   --dir DIR
   --slimit SLIMIT       栈软限制（MiB），默认 2048；-1 不修改，0 请求硬上限；系统拒绝时提示并保留现状
 ```
+
+### 自定义执行命令
+
+以下三种方式互斥。示例在已准备好的 SPEC 根目录运行，使用 `-n` 预览命令。
+`--cmd-eval` 和 `--cmd-script` 都执行可信 Python 代码，预览时同样会运行表达式和
+`build(ctx)`，但不会启动生成的命令或复制替换用的可执行文件。
+
+```bash
+# 给原命令加前缀，沿用 SPEC 指定的输入、输出和错误文件
+./runspec.py -n -c 'perf stat -o "%s" --'
+
+# 传递完整参数数组，用 inherit() 沿用三路重定向
+./runspec.py -n --cmd-eval 'inherit(["env", f"BENCH={benchmark}", *argv])'
+
+# 由外层工具接收文件选项，缺少某一路时自动省略该选项
+./runspec.py -n --cmd-eval '
+[
+    "wrapper",
+    opt("--input", stdin),
+    opt("--output", stdout),
+    opt("--error", stderr),
+    "--", *argv,
+]'
+
+# 从文件加载可复用的构建函数
+./runspec.py -n --cmd-script wrapper.py
+```
+
+例如 `wrapper.py` 可以让程序读取原始输入，并为每条命令单独保存输出和错误日志。
+
+```python
+from runspec import Command, CommandContext
+
+
+def build(ctx: CommandContext):
+    return Command(
+        ["env", f"RUN={ctx.iteration}", *ctx.argv],
+        stdin=ctx.stdin,
+        stdout=ctx.log + ".out",
+        stderr=ctx.log + ".err",
+    )
+```
+
+每个 `Runner` 只编译一次表达式或加载一次脚本。每轮的每条 SPEC 命令都会生成一个
+`ctx`，表达式还可直接使用下表中的同名字段，以及 `Command`、`os`、`Path`、`shlex`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `exe`、`args`、`argv` | 替换后的可执行文件、参数列表、包含文件名的完整列表。已应用 `--exe` 和 `--dup_exe` |
+| `stdin`、`stdout`、`stderr` | SPEC 指定的文件名，缺失为 `None`，相对路径以 benchmark 工作目录为准 |
+| `append_stdout`、`append_stderr` | 仅由尾部 `>>` 或 `2>>` 指定输出时，继承重定向会保留追加写入 |
+| `log`、`cwd` | 当前命令的日志路径和工作目录，均为绝对路径 |
+| `benchmark`、`index`、`iteration` | benchmark 名称、子命令序号和轮次，序号和轮次从 1 开始 |
+| `spec`、`size`、`tune`、`ext` | SPEC 版本、输入规模、调优类型和配置后缀 |
+| `redirect` | 已做 Shell 转义的 SPEC 重定向字符串，用于拼接 Shell 命令 |
+
+Python 构建器返回完整命令，runspec 不再追加程序名或参数。
+
+- 返回列表时直接传给子进程，保留空字符串、空格和引号。列表内的 `None` 会被过滤。
+  `opt("--name", value)` 返回单个 `--name=value` 参数，值为 `None` 或空字符串时返回 `None`。
+- 返回字符串时通过 Shell 执行。需要把多个参数合成一段 Shell 文本时使用 `shlex.join(args)`，
+  接收方也需要按 Shell 语法解析。能传独立参数时优先使用 `*argv`。
+- 列表和字符串默认使用调用进程的标准流。用 `inherit(argv)` 套用 SPEC 指定的三个文件，
+  或用 `Command(argv, stdin=..., stdout=..., stderr=...)` 逐项指定。
+  脚本通过 `ctx.inherit()` 和 `ctx.opt()` 调用同样的辅助函数。
+- `--redirect_stderr` 覆盖外层命令的错误文件，原始的 `ctx.stderr` 仍可作为参数传给外层工具。
+  构建函数本身在启动 runspec 的目录中执行，读取 benchmark 文件时可用 `Path(ctx.cwd)` 定位。
+
+作为库使用时传入 `Runner(cmd_eval=...)` 或 `Runner(cmd_script=...)`。
+这两个参数与 `cmd_prefix` 和 `pre_argv` 互斥。报告中的 `cmds` 仍为可读的命令字符串列表。
 
 ### 多轮测试与 CSV 输出
 
@@ -371,7 +444,7 @@ benchmark 不写入兼容 CSV。默认遇错停止，后续轮次留空；`--loo
 本工具的结果和采集日志。分开的两次调用仍需使用不同 `--title` 或 `--stamp`
 保留结果；本次未改变同名输出覆盖的行为。
 
-回归测试：`python3 -m unittest discover -s tests -p 'test_runspec.py'`。
+运行 `python3 -m unittest discover -s tests` 可验证命令构建、执行和报告输出。
 
 ### 作为 library 使用
 
@@ -394,7 +467,7 @@ print(result["exit_code"], result["csv_path"], result["detail_csv_path"])
 部分 macOS Python 构建不允许在运行时调整栈，即使重新设置原值也可能失败。
 遇到系统拒绝时会输出警告并使用原限制继续运行，不会把未生效的请求当作设置成功。
 这不会增加实际可用的栈空间；如果 benchmark 本身需要更大的栈，仍需单独解决其运行环境限制。
-benchmark 命令在子 shell 中切换工作目录，调用进程的当前目录保持不变。
+benchmark 子进程使用各自的工作目录，调用进程的当前目录保持不变。
 配置错误通过异常报告，benchmark 失败记录在返回结果中，报告写入失败可能抛出 `OSError`。
 返回记录保留原有的非有限浮点值表示，写入 JSON 时转换为 `null`。
 

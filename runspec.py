@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Source: https://github.com/rrwhx/runspec
-"""Run SPEC CPU under an optional command prefix.
+"""Run SPEC CPU with a shell prefix or a Python command builder.
 
 Two ways to use this module:
 
@@ -34,6 +34,7 @@ import math
 import os
 import re
 import resource
+import runpy
 import shlex
 import shutil
 import signal
@@ -42,7 +43,11 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
+from typing import List, Optional, Union
 
 
 _SPEC_LAYOUTS = {
@@ -150,39 +155,196 @@ def _matches(query, candidate, substring=False):
     return False
 
 
-def _waitstatus_to_rc(r):
-    """Reduce os.system's encoded wait status to a sane exit code."""
-    if r == 0:
-        return 0
-    try:
-        return os.waitstatus_to_exitcode(r) or 1
-    except (AttributeError, ValueError):
-        return r
+@dataclass
+class Command:
+    """A direct argument list or a shell command, with optional host I/O."""
+    argv: Union[List[str], str]
+    stdin: Optional[str] = None
+    stdout: Optional[str] = None
+    stderr: Optional[str] = None
+    append_stdout: bool = False
+    append_stderr: bool = False
+
+    def __post_init__(self):
+        if isinstance(self.argv, list):
+            # Snapshot each invocation, even if a builder reuses a list.
+            self.argv = [os.fsdecode(a) for a in self.argv if a is not None]
+            if not self.argv or not self.argv[0]:
+                raise ValueError("missing executable in command list")
+        elif not isinstance(self.argv, str) or not self.argv.strip():
+            raise ValueError("expected a non-empty argument list, shell string or Command")
+        for field in ("stdin", "stdout", "stderr"):
+            path = getattr(self, field)
+            if path is not None:
+                setattr(self, field, os.fsdecode(path))
+        words = self.argv if isinstance(self.argv, list) else [self.argv]
+        if any("\0" in s for s in (*words, self.stdin, self.stdout, self.stderr) if s):
+            raise ValueError("commands and paths cannot contain NUL bytes")
+
+    def __str__(self):
+        cmd = self.argv if isinstance(self.argv, str) else shlex.join(self.argv)
+        return " ".join(filter(None, (cmd, _redirect(self))))
 
 
-def _run_shell(cmd, timeout=None):
-    """Run cmd via the shell; return a normalized exit code (0 == success).
+def _redirect(command):
+    streams = (("<", command.stdin),
+               ("1>>" if command.append_stdout else "1>", command.stdout),
+               ("2>>" if command.append_stderr else "2>", command.stderr))
+    return " ".join(op + shlex.quote(path) for op, path in streams if path is not None)
 
-    When timeout (seconds) is set and exceeded, the whole process group is
-    killed and 124 is returned (matching the GNU ``timeout`` convention).
-    Without a timeout the behaviour is identical to the previous os.system().
-    """
-    if not timeout or timeout <= 0:
-        return _waitstatus_to_rc(os.system(cmd))
-    # start_new_session makes proc the leader of a fresh session and process
-    # group whose pgid == proc.pid, so the whole subtree can be signalled via
-    # killpg(proc.pid, ...) without a getpgid() race on the leader's exit.
-    proc = subprocess.Popen(cmd, shell=True, start_new_session=True)
-    try:
-        return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+
+@dataclass
+class CommandContext:
+    """SPEC command after executable replacement, before applying a wrapper."""
+    exe: str
+    args: List[str]
+    stdin: Optional[str]
+    stdout: Optional[str]
+    stderr: Optional[str]
+    log: str
+    cwd: str
+    benchmark: str
+    index: int
+    spec: str
+    size: str
+    tune: str
+    ext: str
+    iteration: int
+    append_stdout: bool = False
+    append_stderr: bool = False
+
+    @property
+    def argv(self):
+        return [self.exe, *self.args]
+
+    @property
+    def redirect(self):
+        return _redirect(self)
+
+    @staticmethod
+    def opt(name, value):
+        """Emit one --name=value argument, or omit it if absent."""
+        return None if value is None or value == "" else f"{name}={value}"
+
+    def inherit(self, argv):
+        return Command(argv, self.stdin, self.stdout, self.stderr,
+                       self.append_stdout, self.append_stderr)
+
+
+def _load_builder(cmd_eval, cmd_script):
+    """Compile trusted Python once per Runner, including for dry runs."""
+    if cmd_eval is not None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        print(f"[timeout] killed process group after {timeout}s: {cmd}", file=sys.stderr)
-        return 124
+            code = compile(cmd_eval.strip(), "<cmd-eval>", "eval")
+        except SyntaxError as exc:
+            raise ValueError(f"--cmd-eval: {exc}") from exc
+
+        def evaluate(ctx):
+            # A single namespace also makes the fields visible in comprehensions.
+            scope = dict(vars(ctx), ctx=ctx, argv=ctx.argv, redirect=ctx.redirect,
+                         opt=ctx.opt, inherit=ctx.inherit, Command=Command,
+                         os=os, shlex=shlex, Path=Path)
+            return eval(code, scope)
+
+        return evaluate
+    if cmd_script is not None:
+        try:
+            build = runpy.run_path(os.fspath(cmd_script)).get("build")
+        except Exception as exc:
+            raise ValueError(f"--cmd-script {cmd_script}: {exc}") from exc
+        if not callable(build):
+            raise ValueError(f"--cmd-script {cmd_script}: expected a build(ctx) function")
+        return build
+    return None
+
+
+def _parse_spec_line(line, *, parse_redirects=True):
+    """Keep the original shell text alongside decoded arguments for builders."""
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = []
+    # Offsets distinguish quoted arguments like ">file" from redirections.
+    while True:
+        start = lexer.instream.tell()
+        word = lexer.get_token()
+        if word is None:
+            break
+        raw = line[start:lexer.instream.tell()].strip()
+        words.append((word, start, raw))
+
+    directives = {"-i": "stdin", "-o": "stdout", "-e": "stderr"}
+    streams = dict.fromkeys(directives.values())
+    first = 0
+    while first < len(words) and words[first][0] in directives:
+        if first + 1 >= len(words):
+            raise ValueError(f"missing path after {words[first][0]}")
+        streams[directives[words[first][0]]] = words[first + 1][0]
+        first += 2
+
+    # Some SPEC versions repeat the leading directives as trailing shell
+    # redirects. Prefer the directives and use trailing paths as a fallback.
+    words = words[first:]
+    if not words:
+        raise ValueError("missing executable")
+    last = len(line)
+    while parse_redirects and len(words) > 1:
+        separate = len(words) > 2 and re.fullmatch(r"<|[12]?>>?", words[-2][2])
+        token, start, raw = words[-2 if separate else -1]
+        match = re.match(r"<|[12]?>>?", raw)
+        if not match:
+            break
+        op = match.group()
+        path = words.pop()[0] if separate else token[len(op):]
+        if not path or path.startswith("&"):
+            raise ValueError(f"unsupported redirection: {op}{path}")
+        key = "stdin" if op == "<" else "stderr" if op.startswith("2") else "stdout"
+        if streams[key] is None:
+            streams[key] = path
+            if op.endswith(">>"):
+                streams["append_" + key] = True
+        words.pop()
+        last = start
+
+    argv = [word for word, _, _ in words]
+    raw = line[words[0][1]:last].strip()
+    return argv, raw, streams
+
+
+def _run_command(command, cwd, timeout=None):
+    """Run in the benchmark directory without changing the parent process."""
+    limit = timeout if timeout and timeout > 0 else None
+    with ExitStack() as files:
+        def stream(path, mode):
+            if path is None:
+                return None
+            return files.enter_context(open(os.path.join(cwd, path), mode))
+
+        stdin = stream(command.stdin, "rb")
+        stdout = stream(command.stdout, "ab" if command.append_stdout else "wb")
+        if stdout and command.stderr == command.stdout:
+            stderr = subprocess.STDOUT
+        else:
+            stderr = stream(command.stderr, "ab" if command.append_stderr else "wb")
+        try:
+            proc = subprocess.Popen(command.argv, shell=isinstance(command.argv, str),
+                                    cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
+                                    start_new_session=limit is not None)
+        except (FileNotFoundError, PermissionError) as exc:
+            # Match shell exit codes so --loose can continue with the next command.
+            print(f"[!] {exc}", file=sys.stderr)
+            return 127 if isinstance(exc, FileNotFoundError) else 126
+        try:
+            return proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            # The new session lets us kill the entire process group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            print(f"[timeout] killed process group after {timeout}s: {command}", file=sys.stderr)
+            return 124
 
 
 def _json_safe(obj):
@@ -211,7 +373,11 @@ class Runner:
     the calling process's soft stack limit, preserving its hard limit. If
     the OS refuses the change, the current limit is retained with a warning.
     Use slimit=-1 to leave limits unchanged; dry runs never change them. Benchmark
-    commands change directory in child shells, not in the calling process.
+    commands run in their benchmark directories without changing the caller's cwd.
+
+    cmd_eval and cmd_script build complete commands from a CommandContext.
+    Both execute trusted Python even in dry runs. Return a list for direct
+    execution, a string for the shell, or a Command for explicit host I/O.
 
     For wrappers: prefer ``pre_argv=["qemu", ..., "-D", "{log}", "--"]`` over
     ``cmd_prefix="qemu ... -D %s --"`` — list form avoids shell-quoting bugs.
@@ -235,6 +401,8 @@ class Runner:
                  intfp=True,
                  cmd_prefix="",
                  pre_argv=None,
+                 cmd_eval=None,
+                 cmd_script=None,
                  title="test_title",
                  stamp="time",
                  result_dir=None,
@@ -246,6 +414,11 @@ class Runner:
                  repeat=1):
         if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
             raise ValueError("repeat must be a positive integer")
+        if sum((bool(cmd_prefix), pre_argv is not None,
+                cmd_eval is not None, cmd_script is not None)) > 1:
+            raise ValueError("cmd_prefix, pre_argv, cmd_eval and cmd_script are mutually exclusive")
+        self._builder = _load_builder(cmd_eval, cmd_script)
+        self._iteration = 1
         self.repeat = repeat
         self.spec_dir = os.path.abspath(dir)
         self.exe_dir = os.path.abspath(exe) if exe else ""
@@ -333,7 +506,7 @@ class Runner:
     # ------------------------------------------------------------------ helpers
 
     def _cmd_uses_log_dir(self):
-        if "%s" in self.cmd_prefix:
+        if self._builder is not None or "%s" in self.cmd_prefix:
             return True
         if self.pre_argv and any("{log}" in a for a in self.pre_argv):
             return True
@@ -419,84 +592,74 @@ class Runner:
     def _score_type(self, benchmark):
         return "int" if benchmark in self.CINT else "xfp"
 
-    def _build_prefix(self, logfile):
-        if self.pre_argv is not None:
-            resolved = [a.replace("{log}", logfile) for a in self.pre_argv]
-            return (shlex.join(resolved) + " ") if resolved else ""
-        if "%s" in self.cmd_prefix:
-            return self.cmd_prefix.replace("%s", logfile)
-        if not self.cmd_prefix:
-            return ""
-        return self.cmd_prefix + " "
+    def _resolve_exe(self, exe, cwd):
+        basename = os.path.basename(exe)
+        match = re.search(r"_(base|peak)", basename)
+        if not match:
+            raise RuntimeError(f"{basename} has no _base or _peak suffix")
+        pattern = glob.escape(os.path.join(self.exe_dir, basename[:match.end()])) + "*"
+        matches = glob.glob(pattern)
+        if not matches:
+            raise FileNotFoundError(f"no exe found for '{basename}' in {self.exe_dir}")
+        path = matches[0]
+        if not self.copy_exe:
+            return path
+        if not self.dry_run:
+            shutil.copy2(path, cwd)
+        return "./" + os.path.basename(path)
+
+    def _make_command(self, ctx, raw):
+        if self._builder is not None:
+            result = self._builder(ctx)
+            command = result if isinstance(result, Command) else Command(result)
+        elif self.pre_argv is not None:
+            prefix = [a.replace("{log}", ctx.log) for a in self.pre_argv]
+            command = ctx.inherit(prefix + ctx.argv)
+        else:
+            # Preserve where redirections bind in existing shell pipelines.
+            prefix = self.cmd_prefix.replace("%s", ctx.log)
+            if self.redirect_stderr:
+                ctx = replace(ctx, stderr=ctx.log + ".stderr", append_stderr=False)
+            return Command(" ".join(filter(None, (prefix, raw, ctx.redirect))))
+        if self.redirect_stderr:
+            command = replace(command, stderr=ctx.log + ".stderr", append_stderr=False)
+        return command
 
     def _build_cmds(self, benchmark, speccmds_filename):
-        with open(speccmds_filename) as f:
-            lines = f.readlines()
-        cmds = []
-        logs = []
-        index = 0
-        for line in lines:
-            line = line.rstrip('\n\r')
-            # Skip empty lines, comments, and end-of-file markers
-            if not line or not line.strip() or line.startswith('#') or line.strip() == '__END__':
-                continue
-            if any(line.startswith(p) for p in self.speccmd_ignore_prefix):
-                continue
-            index += 1
-            cmd_args = line.split(" ")
-            i = 0
-            stdin = stdout = stderr = ""
-            while i < len(cmd_args):
-                if cmd_args[i] == "-i" and i + 1 < len(cmd_args):
-                    stdin = cmd_args[i + 1]; i += 2
-                elif cmd_args[i] == "-o" and i + 1 < len(cmd_args):
-                    stdout = cmd_args[i + 1]; i += 2
-                elif cmd_args[i] == "-e" and i + 1 < len(cmd_args):
-                    stderr = cmd_args[i + 1]; i += 2
-                else:
-                    break
-            cmd = " ".join(cmd_args[i:])
-            if not cmd.strip():
-                continue  # skip lines that produced no command
-            if self.spec in ("2017", "2026"):
-                # 2017/2026 appends shell redirections (< in > out 2>> err)
-                # after the real command.  Strip them from the right; the
-                # -o/-e directives already captured stdout/stderr paths above.
-                cmd = re.sub(r'\s+(?:[12]?>>?|<)\s*\S+(?:\s+(?:[12]?>>?|<)\s*\S+)*\s*$', '', cmd)
-            if self.exe_dir:
-                cmd_sp = cmd.strip().split()
-                if not cmd_sp:
+        cwd = os.path.abspath(os.path.dirname(speccmds_filename))
+        # Older suites can contain literal shell syntax in the command body.
+        parse_redirects = (self._builder is not None or self.pre_argv is not None
+                           or self.spec in ("2017", "2026"))
+        cmds, logs = [], []
+        with open(speccmds_filename) as source:
+            for lineno, line in enumerate(source, 1):
+                line = line.strip()
+                if not line or line.startswith("#") or line == "__END__":
                     continue
-                basename = os.path.basename(cmd_sp[0])
-                if "_base" in basename:
-                    benchname = basename[:basename.find("_base")]
-                    glob_pattern = benchname + "_base*"
-                elif "_peak" in basename:
-                    benchname = basename[:basename.find("_peak")]
-                    glob_pattern = benchname + "_peak*"
-                else:
-                    raise RuntimeError(f"{basename} has not _base and _peak")
-                matches = glob.glob(os.path.join(self.exe_dir, glob_pattern))
-                if not matches:
-                    raise FileNotFoundError(f"no exe found for '{benchname}' in {self.exe_dir}")
-                realpath_exe = matches[0]
-                if self.copy_exe:
-                    shutil.copy2(realpath_exe, os.path.dirname(speccmds_filename))
-                    cmd = " ".join(["./" + os.path.basename(realpath_exe)] + cmd_sp[1:])
-                else:
-                    cmd = " ".join([realpath_exe] + cmd_sp[1:])
-            if self.dup_exe:
-                cmd = cmd.strip().split()[0] + " " + cmd
-            logfile = f"{self._active_log_dir}/{self._intfp_prefix(benchmark)}{benchmark}_{index}{self.suffix}"
-            logs.append(logfile)
-            if self.redirect_stderr:
-                stderr = shlex.quote(logfile + ".stderr")
-            prefix = self._build_prefix(logfile)
-            full = " ".join([prefix, cmd,
-                             f"<{stdin}" if stdin else "",
-                             f"1>{stdout}" if stdout else "",
-                             f"2>{stderr}" if stderr else ""])
-            cmds.append(full)
+                if any(line.startswith(p) for p in self.speccmd_ignore_prefix):
+                    continue
+                index = len(cmds) + 1
+                name = f"{self._intfp_prefix(benchmark)}{benchmark}_{index}{self.suffix}"
+                logfile = os.path.join(self._active_log_dir, name)
+                try:
+                    argv, raw, streams = _parse_spec_line(line, parse_redirects=parse_redirects)
+                    if self.exe_dir:
+                        argv[0] = self._resolve_exe(argv[0], cwd)
+                        raw = shlex.join(argv)
+                    if self.dup_exe:
+                        argv.insert(0, argv[0])
+                        raw = shlex.quote(argv[0]) + " " + raw
+                    ctx = CommandContext(
+                        exe=argv[0], args=argv[1:], log=logfile, cwd=cwd, benchmark=benchmark,
+                        index=index, spec=self.spec, size=self.size, tune=self.tune,
+                        ext=self.ext, iteration=self._iteration, **streams,
+                    )
+                    cmds.append(self._make_command(ctx, raw))
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"{speccmds_filename}:{lineno}: cannot build command #{index}: {exc}"
+                    ) from exc
+                logs.append(logfile)
         if not cmds:
             raise RuntimeError(f"no commands found in {speccmds_filename}")
         return cmds, logs
@@ -548,7 +711,7 @@ class Runner:
             if self.dry_run or self.verbose:
                 print(full_cmd)
             if not self.dry_run:
-                rc = _run_shell(full_cmd, self.timeout)
+                rc = _run_command(cmd, work_dir, self.timeout)
                 if rc:
                     print(f"error {benchmark}, return value:{rc}")
                     print(f"work_dir {work_dir}")
@@ -566,7 +729,7 @@ class Runner:
             "ratio": ratio,
             "exit_code": exit_code,
             "logs": logs,
-            "cmds": cmds,
+            "cmds": [str(cmd) for cmd in cmds],
             "work_dir": work_dir,
         }
 
@@ -626,7 +789,7 @@ class Runner:
                 "name": b, "score_type": self._score_type(b),
                 "reftime": reftime, "runtime": 0.0,
                 "ratio": float("nan"), "exit_code": 0,
-                "logs": logs, "cmds": cmds, "work_dir": work_dir,
+                "logs": logs, "cmds": [str(cmd) for cmd in cmds], "work_dir": work_dir,
             }
             for idx, c in enumerate(cmds, 1):
                 all_tasks.append((b, work_dir, c, f"cd {shlex.quote(work_dir)} && {c}", idx))
@@ -644,9 +807,9 @@ class Runner:
                 "removed. Use a run dir with independent input/output.")
 
         def _run(task_tuple):
-            _, _, _, task_str, _ = task_tuple
+            _, cwd, command, _, _ = task_tuple
             t0 = time.perf_counter()
-            rc = _run_shell(task_str, self.timeout)
+            rc = _run_command(command, cwd, self.timeout)
             return rc, time.perf_counter() - t0
 
         failures = []
@@ -838,6 +1001,7 @@ class Runner:
                     json_path = os.path.join(log_dir, "result.json")
                     if not self.dry_run:
                         os.makedirs(log_dir, exist_ok=True)
+                self._iteration = i
                 self._active_log_dir = log_dir
                 results = []
                 try:
@@ -862,6 +1026,7 @@ class Runner:
                 if error or (not self.loose and run["exit_code"]):
                     break
         finally:
+            self._iteration = 1
             self._active_log_dir = previous_log_dir
 
         if self.repeat == 1:
@@ -911,19 +1076,24 @@ def _make_parser():
     p.add_argument('--repeat', default=1, type=int,
                    help="run the suite N times and summarize median runtimes (positive integer; default: 1)")
     p.add_argument('--redirect_stderr', action='store_true',
-                   help="redirect stderr to logfile.stderr")
+                   help="redirect host stderr to logfile.stderr, leaving ctx.stderr unchanged")
     p.add_argument('-l', '--loose', action='store_true', help="ignore errors")
     p.add_argument('-n', '--dry_run', action='store_true',
-                   help="Don't actually run any cmd; just print them.")
+                   help="build and print commands without launching them")
     p.add_argument('-v', '--verbose', action='store_true',
                    help="Print cmd before exec cmd")
     p.add_argument('--intfp', dest='intfp', action='store_true', default=True,
                    help="intfp prefix (default: on; use --no-intfp to disable)")
     p.add_argument('--no-intfp', dest='intfp', action='store_false',
                    help="disable intfp prefix")
-    p.add_argument('-c', '--cmd_prefix', default='',
-                   help=(r'cmd prefix before real cmd, %%s for output, '
-                         r'eg: -c "perf stat -o %%s "'))
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('-c', '--cmd-prefix', '--cmd_prefix', default='',
+                      help='shell prefix before the SPEC command, %%s for the log path')
+    mode.add_argument('--cmd-eval', metavar='EXPR',
+                      help='trusted Python expression returning argv, shell text or Command '
+                           '(also evaluated in dry runs)')
+    mode.add_argument('--cmd-script', metavar='FILE',
+                      help='trusted Python file defining build(ctx) (also called in dry runs)')
     p.add_argument('--title', default="test_title")
     p.add_argument('--stamp', default="time")
     p.add_argument('--result_dir',
@@ -958,6 +1128,7 @@ def _cli():
             redirect_stderr=args.redirect_stderr, loose=args.loose,
             dry_run=args.dry_run, verbose=args.verbose,
             intfp=args.intfp, cmd_prefix=args.cmd_prefix,
+            cmd_eval=args.cmd_eval, cmd_script=args.cmd_script,
             title=args.title, stamp=args.stamp,
             result_dir=args.result_dir, copy_exe=not args.no_copy_exe,
             dup_exe=args.dup_exe, slimit=args.slimit,
@@ -965,7 +1136,7 @@ def _cli():
             repeat=args.repeat,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as e:
-        print(str(e))
+        print(str(e), file=sys.stderr)
         sys.exit(1)
     print("log dir is %s" % runner.log_dir, file=sys.stderr)
     payload = runner.run()
@@ -973,4 +1144,6 @@ def _cli():
 
 
 if __name__ == "__main__":
+    # A builder importing Command must see the same class as the CLI.
+    sys.modules.setdefault("runspec", sys.modules[__name__])
     _cli()
