@@ -88,6 +88,22 @@ class TestPMU(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown PMU platform"):
             pmu.load_profile(platform="unknown")
 
+    def test_ratio_names_are_consistent_across_profiles(self):
+        expected = {
+            "branch_miss_ratio", "itlb_walk_ratio", "dtlb_walk_ratio",
+            "l1i_miss_ratio", "l1_itlb_miss_ratio", "l1d_miss_ratio",
+            "l1_dtlb_miss_ratio", "l2_miss_ratio", "l3_miss_ratio",
+        }
+        for platform in ("zen5", "gnr", "v2", "v3"):
+            for name in ("default", "branch", "generic", "two_counters"):
+                with self.subTest(platform=platform, profile=name):
+                    profile = pmu.load_profile(name, platform=platform)
+                    metrics = profile.metrics(counts(profile))
+                    self.assertFalse(any(k.endswith("_rate") for k in metrics))
+                    ratios = {k for k in metrics if k.endswith("_ratio")}
+                    self.assertEqual(ratios, expected if name == "default"
+                                     else {"branch_miss_ratio"})
+
     def test_branch_profile(self):
         for platform, codes in [
             ("zen5", ["r00c0", "r0076", "r00c2", "r00c3"]),
@@ -105,10 +121,10 @@ class TestPMU(unittest.TestCase):
                 self.assertEqual(profile.metrics(data), {
                     "instructions": 1000, "cycles": 500, "ipc": 2,
                     "branches": 200, "branch_misses": 4,
-                    "branch_mispredict_rate": 0.02, "branch_mpki": 4,
+                    "branch_miss_ratio": 0.02, "branch_mpki": 4,
                 })
                 empty = profile.metrics(dict.fromkeys(data, 0))
-                self.assertIsNone(empty["branch_mispredict_rate"])
+                self.assertIsNone(empty["branch_miss_ratio"])
                 self.assertIsNone(empty["branch_mpki"])
 
     def test_each_group_has_ipc_and_fits_counters(self):
@@ -280,7 +296,7 @@ class TestPMU(unittest.TestCase):
                 for key, value in zip(keys[3:7], expected):
                     self.assertAlmostEqual(m[key], value)
                 self.assertTrue(all(m[key] is None for key in keys[7:15]))
-                self.assertEqual(m["branch_mispredict_rate"], 0.05)
+                self.assertEqual(m["branch_miss_ratio"], 0.05)
                 self.assertEqual(m["branch_mpki"], 2.5)
                 self.assertEqual(m["l1_itlb_mpki"], 2)
                 self.assertEqual(m["l1_dtlb_mpki"], 5)
@@ -312,7 +328,7 @@ class TestPMU(unittest.TestCase):
                     row, = csv.DictReader(stream)
                 self.assertEqual(row["platform"], platform)
                 self.assertEqual(row["tma_core_bound"], "")
-                self.assertEqual(float(row["itlb_walk_rate"]), 0.2)
+                self.assertEqual(float(row["itlb_walk_ratio"]), 0.2)
                 self.assertAlmostEqual(float(row["dtlb_walk_mpki"]), 2 / 3)
 
     def test_gnr_group_denominators(self):
@@ -340,7 +356,7 @@ class TestPMU(unittest.TestCase):
         self.assertAlmostEqual(metrics["l1_dtlb_miss_ratio"], 0.75)
         self.assertAlmostEqual(metrics["l1_dtlb_mpki"], 150)
         self.assertIsNone(metrics["l1i_miss_ratio"])
-        self.assertIsNone(metrics["itlb_walk_rate"])
+        self.assertIsNone(metrics["itlb_walk_ratio"])
         self.assertIsNone(metrics["l1_itlb_miss_ratio"])
         data["3", "mem_inst_retired.any"] = 0
         self.assertIsNone(profile.metrics(data)["l1d_miss_ratio"])
@@ -387,7 +403,7 @@ class TestPMU(unittest.TestCase):
             self.assertAlmostEqual(metrics["tma_" + first], part)
             self.assertAlmostEqual(metrics["tma_" + second], share - part)
         self.assertEqual(metrics["branch_mpki"], 15)
-        self.assertEqual(metrics["branch_mispredict_rate"], 0.3)
+        self.assertEqual(metrics["branch_miss_ratio"], 0.3)
         data["2", "de_no_dispatch_per_slot.no_ops_from_frontend"] = 0
         self.assertIsNone(profile.metrics(data)["tma_fetch_latency"])
         self.assertIsNone(profile.metrics(data)["tma_fetch_bandwidth"])
@@ -411,7 +427,7 @@ class TestPMU(unittest.TestCase):
         self.assertAlmostEqual(metrics["l3_miss_ratio"], 0.25)
         self.assertAlmostEqual(metrics["l2_miss_ratio"], 0.04)
         self.assertAlmostEqual(metrics["l1_dtlb_miss_ratio"], 100 / 450)
-        self.assertAlmostEqual(metrics["dtlb_walk_rate"], 0.5)
+        self.assertAlmostEqual(metrics["dtlb_walk_ratio"], 0.5)
         data["6", "ls_pref_instr_disp.all"] = 450
         data["3", "ls_not_halted_cyc"] = 0
         self.assertIsNone(profile.metrics(data)["l1d_miss_ratio"])
@@ -474,7 +490,7 @@ class TestPMU(unittest.TestCase):
             "instructions": 200,
             "cycles": 100,
             "ipc": 2,
-            "branch_mispredict_rate": 0.05,
+            "branch_miss_ratio": 0.05,
             "branch_mpki": 10,
         })
         with self.assertRaises(ValueError):
@@ -612,13 +628,13 @@ class TestPMU(unittest.TestCase):
                 args = ["--platform", "v2", "--profile", "branch", "-o", str(dest), "--", "prog"]
                 self.assertEqual(worker.main(args), 0)
             metrics = json.loads((dest / "result.json").read_text())["metrics"]
-            self.assertIsNone(metrics["branch_mispredict_rate"])
+            self.assertIsNone(metrics["branch_miss_ratio"])
             self.assertEqual(metrics["branch_mpki"], 0)
             adapter.report(dest, quiet=True)
             for path in [dest / "metrics.csv", dest / "summary/metrics.csv",
                          dest / "summary/benchmark_metrics.csv"]:
                 row, = csv.DictReader(io.StringIO(path.read_text()))
-                self.assertEqual(row["branch_mispredict_rate"], "")
+                self.assertEqual(row["branch_miss_ratio"], "")
                 self.assertEqual(row["branch_misses"], "0")
                 self.assertEqual(row["branch_mpki"], "0.0")
             self.assertEqual(output.getvalue(), (dest / "metrics.csv").read_text())

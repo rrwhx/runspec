@@ -92,20 +92,20 @@ def _topdown(counts, width, frontend_recovery, backend_recovery):
 
 
 def _metrics(counts, topdown, *, itlb, itlb_walk, l1d, l1d_miss, dtlb, dtlb_walk):
-    def miss(group, key, event, accesses, rate_name=None):
+    def miss(group, key, event, accesses):
         return miss_metrics(key, counts[group, event], counts[group, accesses],
-                            counts[group, INSTRUCTIONS], rate_name=rate_name)
+                            counts[group, INSTRUCTIONS])
 
     return {
         **execution_metrics(counts["1", INSTRUCTIONS], counts["1", CYCLES]),
         **topdown,
-        **miss("2", "branch", MISPREDICTED, BRANCHES, "branch_mispredict_rate"),
+        **miss("2", "branch", MISPREDICTED, BRANCHES),
         **miss("3", "l1i", "l1i_cache_refill", "l1i_cache"),
         **miss("3", "l1_itlb", "l1i_tlb_refill", itlb),
-        **miss("3", "itlb_walk", itlb_walk, itlb, "itlb_walk_rate"),
+        **miss("3", "itlb_walk", itlb_walk, itlb),
         **miss("4", "l1d", l1d_miss, l1d),
         **miss("4", "l1_dtlb", "l1d_tlb_refill", dtlb),
-        **miss("4", "dtlb_walk", dtlb_walk, dtlb, "dtlb_walk_rate"),
+        **miss("4", "dtlb_walk", dtlb_walk, dtlb),
         **miss("5", "l2", "l2d_cache_refill", "l2d_cache"),
         **miss("5", "l3", "ll_cache_miss_rd", "ll_cache_rd"),
     }

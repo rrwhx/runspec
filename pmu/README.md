@@ -43,7 +43,7 @@ PMU_PROFILE=branch PMU_REPEAT=2 ~/runspec/pmu/collect_pmu.py -o branch -- ./prog
 
 ### branch
 
-只需运行一次程序就能同时测到四个计数。输出 `instructions`、`cycles`、`ipc`、`branches`、`branch_misses`、`branch_mispredict_rate`（误预测数除以退休分支数）和 `branch_mpki`（每千条退休指令的误预测数）。
+只需运行一次程序就能同时测到四个计数。输出 `instructions`、`cycles`、`ipc`、`branches`、`branch_misses`、`branch_miss_ratio`（误预测数除以退休分支数）和 `branch_mpki`（每千条退休指令的误预测数）。
 
 | 平台 | 退休分支 | 退休误预测分支 |
 |---|---|---|
@@ -116,8 +116,9 @@ from pmu import Profile, execution_metrics, ratio
 def metrics(counts):
     return {
         **execution_metrics(counts["execution", "instructions"], counts["execution", "cycles"]),
-        "branch_mispredict_rate": ratio(counts["branch", "branch-misses"],
-                                        counts["branch", "branches"]),
+        "branch_miss_ratio": ratio(
+            counts["branch", "branch-misses"], counts["branch", "branches"]
+        ),
     }
 
 
@@ -198,7 +199,9 @@ export OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1
 
 同一轮 SPEC 的不同输入命令先累加第一组指令数和周期数，再相除得到 IPC。采集器的 `--repeat N` 也按第一组累计 N 轮，runspec 的各轮则分别输出。其他组重复采集的指令和周期不计入这两个总数。MPKI 等指标仍使用各自同组分母。四个硬件平台的每组 IPC 仍在 `raw.csv`、`benchmark_raw.csv` 的退休指令行以及 `result.json` 的 `group_ipc` 中保留。
 
-比率和槽位占比以小数存储，如 0.125 表示 12.5%。MPKI 按每千条退休指令计。GNR 的 L1I 和指令 TLB 缺少同口径访问分母，三个比率留空，MPKI 正常计算。
+分支误预测、页表遍历和缓存或 TLB 未命中的比率统一使用 `_ratio` 后缀。`branch_miss_ratio` 以退休分支数为分母，`itlb_walk_ratio` 和 `dtlb_walk_ratio` 分别以指令和数据 TLB 的访问数为分母。`_mpki` 表示每千条退休指令的事件次数。
+
+比率和槽位占比以小数存储，如 0.125 表示 12.5%。GNR 的 L1I 和指令 TLB 缺少同口径访问分母，三个比率留空，MPKI 正常计算。
 
 指标不可用或分母为零时，CSV 文件和标准输出保留空字段，JSON 写入 `null`，Python 返回 `None`。实际测得的零值仍为数字。原始事件的 `count` 必须是非负整数，留空会导致汇总报错。
 

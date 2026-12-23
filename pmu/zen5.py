@@ -155,21 +155,13 @@ def default_metrics(counts):
         "tma_machine_clears": ratio(wasted * redirects, slots_1 * recovery_events),
         "tma_light_operations": light,
         "tma_heavy_operations": heavy,
-        **miss_metrics(
-            "branch", mispredicted, counts["3", BRANCHES],
-            counts["3", INSTRUCTIONS], rate_name="branch_mispredict_rate",
-        ),
+        **miss_metrics("branch", mispredicted, counts["3", BRANCHES], counts["3", INSTRUCTIONS]),
         **miss_metrics("l1i", icache_fills, icache_accesses, counts["4", INSTRUCTIONS]),
         **miss_metrics("l1_itlb", itlb_misses, itlb_accesses, instructions_5),
-        **miss_metrics(
-            "itlb_walk", itlb_walks, itlb_accesses, instructions_5, rate_name="itlb_walk_rate"
-        ),
+        **miss_metrics("itlb_walk", itlb_walks, itlb_accesses, instructions_5),
         **miss_metrics("l1d", demand_fills, demand_accesses, instructions_6),
         **miss_metrics("l1_dtlb", dtlb_misses, counts["6", "ls_dispatch.all"], instructions_6),
-        **miss_metrics(
-            "dtlb_walk", dtlb_walks, counts["8", "ls_dispatch.all"], instructions_8,
-            rate_name="dtlb_walk_rate",
-        ),
+        **miss_metrics("dtlb_walk", dtlb_walks, counts["8", "ls_dispatch.all"], instructions_8),
         **miss_metrics("l2", l2_misses, l2_accesses, instructions_8),
         **miss_metrics(
             "l3", outside_ccx, beyond_l2 if outside_ccx >= 0 else None, counts["7", INSTRUCTIONS]

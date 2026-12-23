@@ -156,12 +156,10 @@ def default_metrics(counts):
         "tma_machine_clears": ratio(max(0, wasted - branch_slots), slots_1),
         "tma_light_operations": _remainder(retiring, heavy),
         "tma_heavy_operations": heavy,
-        **miss_metrics(
-            "branch", mispredicted, branches, instructions_3, rate_name="branch_mispredict_rate"
-        ),
+        **miss_metrics("branch", mispredicted, branches, instructions_3),
         **miss_metrics("l1i", counts["3", "l2_rqsts.all_code_rd"], None, instructions_3),
         **miss_metrics("l1_itlb", itlb_misses, None, instructions_2),
-        **miss_metrics("itlb_walk", itlb_walks, None, instructions_2, rate_name="itlb_walk_rate"),
+        **miss_metrics("itlb_walk", itlb_walks, None, instructions_2),
         "l1d_miss_ratio": l1d_ratio,
         "l1d_mpki": ratio(1000 * l2_accesses, instructions_4),
         "l1_dtlb_miss_ratio": (
@@ -172,7 +170,7 @@ def default_metrics(counts):
             1000 * (walks / instructions_5 + hits / instructions_3)
             if instructions_5 and instructions_3 else None
         ),
-        **miss_metrics("dtlb_walk", walks, mem_ops_5, instructions_5, rate_name="dtlb_walk_rate"),
+        **miss_metrics("dtlb_walk", walks, mem_ops_5, instructions_5),
         **miss_metrics("l2", l2_misses, l2_accesses, instructions_4),
         **miss_metrics("l3", l3_misses, l3_accesses, instructions_2),
     }

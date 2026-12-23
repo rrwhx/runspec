@@ -51,10 +51,11 @@ def execution_metrics(instructions, cycles):
     }
 
 
-def miss_metrics(key, misses, accesses, instructions, *, rate_name=None):
+def miss_metrics(key, misses, accesses, instructions):
     """An unavailable access count still allows MPKI to be reported."""
+    name = f"{key}_ratio" if key.endswith("_walk") else f"{key}_miss_ratio"
     return {
-        rate_name or f"{key}_miss_ratio": None if accesses is None else ratio(misses, accesses),
+        name: None if accesses is None else ratio(misses, accesses),
         f"{key}_mpki": ratio(1000 * misses, instructions),
     }
 
@@ -64,8 +65,7 @@ def branch_metrics(instructions, cycles, branches, misses):
         **execution_metrics(instructions, cycles),
         "branches": branches,
         "branch_misses": misses,
-        "branch_mispredict_rate": ratio(misses, branches),
-        "branch_mpki": ratio(1000 * misses, instructions),
+        **miss_metrics("branch", misses, branches, instructions),
     }
 
 
@@ -153,8 +153,7 @@ def generic_metrics(counts):
     mispredicted = counts["core", "branch-misses"]
     return {
         **execution_metrics(instructions, counts["core", "cycles"]),
-        "branch_mispredict_rate": ratio(mispredicted, counts["core", "branches"]),
-        "branch_mpki": ratio(1000 * mispredicted, instructions),
+        **miss_metrics("branch", mispredicted, counts["core", "branches"], instructions),
     }
 
 
@@ -167,9 +166,7 @@ TWO_COUNTER_GROUPS = {
 def two_counter_metrics(counts):
     return {
         **execution_metrics(counts["execution", "instructions"], counts["execution", "cycles"]),
-        "branch_mispredict_rate": ratio(
-            counts["branch", "branch-misses"], counts["branch", "branches"]
-        ),
+        "branch_miss_ratio": ratio(counts["branch", "branch-misses"], counts["branch", "branches"]),
     }
 
 
