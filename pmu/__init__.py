@@ -32,6 +32,8 @@ def platform_id(cpuinfo=None):
         key, separator, value = line.partition(":")
         if separator:
             fields[key.strip()] = value.strip()
+    if fields.get("CPU implementer", "").lower() == "0x41":
+        return {"0xd4f": "v2", "0xd83": "v3"}.get(fields.get("CPU part", "").lower(), "generic")
     signature = (fields.get("vendor_id"), fields.get("cpu family"), fields.get("model"))
     return _CPU_MODELS.get(signature, "generic")
 
@@ -132,7 +134,11 @@ class Profile:
         events = []
         for label, spec in self.groups[group].items():
             if _RAW_CODE.fullmatch(spec):
-                spec = f"cpu/config=0x{spec[1:]},name={label}/"
+                # Arm core PMU names vary by kernel. The raw form does not require "cpu".
+                if self.platform in ("v2", "v3"):
+                    spec = f"{spec}/name={label}/"
+                else:
+                    spec = f"cpu/config=0x{spec[1:]},name={label}/"
             events.append(spec)
         return "{" + ",".join(events) + "}:uD"
 
@@ -178,18 +184,24 @@ def load_profile(source=None, *, platform="auto", recorded=None):
 
     Only explicit sources may execute a file. A recorded name is data.
     """
-    from . import gnr, zen5
+    from . import gnr, neoverse, zen5
 
-    platforms = {"zen5": zen5, "gnr": gnr, "generic": None}
+    platforms = {
+        "zen5": (zen5, zen5.PROFILES),
+        "gnr": (gnr, gnr.PROFILES),
+        "v2": (neoverse, neoverse.V2_PROFILES),
+        "v3": (neoverse, neoverse.V3_PROFILES),
+        "generic": (None, {}),
+    }
     if platform == "auto" and recorded is None:
         platform = platform_id()
     if platform not in platforms:
         raise ValueError(f"unknown PMU platform {platform!r}")
 
-    cpu = platforms[platform]
+    cpu, profiles = platforms[platform]
     name = os.fspath(source) if source else recorded or "default"
-    if cpu and name in cpu.PROFILES:
-        groups, metrics = cpu.PROFILES[name]
+    if name in profiles:
+        groups, metrics = profiles[name]
         profile = Profile(name, groups, metrics, catalog=cpu.EVENTS,
                           ipc_events=(cpu.INSTRUCTIONS, cpu.CYCLES))
     elif name in _PORTABLE:

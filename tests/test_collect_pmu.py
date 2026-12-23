@@ -59,6 +59,10 @@ class TestPMU(unittest.TestCase):
             ("vendor_id : AuthenticAMD\ncpu family : 26\nmodel : 2", "zen5"),
             ("vendor_id : GenuineIntel\ncpu family : 6\nmodel : 173", "gnr"),
             ("vendor_id : GenuineIntel\ncpu family : 6\nmodel : 85", "generic"),
+            ("CPU implementer : 0x41\nCPU part : 0xd4f\nCPU revision : 1", "v2"),
+            ("CPU implementer : 0x41\nCPU part : 0xD83", "v3"),
+            ("CPU implementer : 0x41\nCPU part : 0xd49", "generic"),
+            ("CPU implementer : 0x42\nCPU part : 0xd4f", "generic"),
             ("CPU implementer : 0x41", "generic"),
         ]
         for cpuinfo, expected in cases:
@@ -69,6 +73,8 @@ class TestPMU(unittest.TestCase):
         for platform, name, groups in [
             ("zen5", "default", list("12345678")),
             ("gnr", "default", list("12345")),
+            ("v2", "default", list("12345")),
+            ("v3", "default", list("12345")),
             ("generic", "default", ["core"]),
             ("zen5", "generic", ["core"]),
             ("gnr", "two_counters", ["execution", "branch"]),
@@ -86,13 +92,15 @@ class TestPMU(unittest.TestCase):
         for platform, codes in [
             ("zen5", ["r00c0", "r0076", "r00c2", "r00c3"]),
             ("gnr", ["r00c4", "r00c5", "r003c", "r00c0"]),
+            ("v2", ["r08", "r11", "r21", "r22"]),
+            ("v3", ["r08", "r11", "r21", "r22"]),
         ]:
             with self.subTest(platform=platform):
                 profile = pmu.load_profile("branch", platform=platform)
                 self.assertEqual(list(profile.groups), ["1"])
                 self.assertEqual(list(profile.groups["1"].values()), codes)
-                values = dict(zip(codes, [1000, 500, 200, 4] if platform == "zen5"
-                                  else [200, 4, 500, 1000]))
+                samples = [200, 4, 500, 1000] if platform == "gnr" else [1000, 500, 200, 4]
+                values = dict(zip(codes, samples))
                 data = {("1", name): values[code] for name, code in profile.groups["1"].items()}
                 self.assertEqual(profile.metrics(data), {
                     "instructions": 1000, "cycles": 500, "ipc": 2,
@@ -107,6 +115,8 @@ class TestPMU(unittest.TestCase):
         for platform, sizes, pair in [
             ("zen5", [6, 6, 6, 5, 5, 6, 5, 6], ("r00c0", "r0076")),
             ("gnr", [9, 9, 8, 9, 5], ("r003c", "r00c0")),
+            ("v2", [7, 4, 7, 7, 6], ("r08", "r11")),
+            ("v3", [7, 4, 7, 7, 6], ("r08", "r11")),
         ]:
             profile = pmu.load_profile(platform=platform)
             data = counts(profile)
@@ -114,7 +124,7 @@ class TestPMU(unittest.TestCase):
             for group, events in profile.groups.items():
                 codes = list(events.values())
                 self.assertEqual(len(events), sizes[int(group) - 1])
-                self.assertEqual(tuple(codes[:2] if platform == "zen5" else codes[-2:]), pair)
+                self.assertEqual(tuple(codes[-2:] if platform == "gnr" else codes[:2]), pair)
                 data[group, ins] = 100 * int(group)
                 self.assertEqual(profile.group_ipc(data)[group], int(group))
             data["1", cycles] = 0
@@ -124,6 +134,8 @@ class TestPMU(unittest.TestCase):
         cases = [
             ("zen5", "default", "1", "ex_ret_instr", "ls_not_halted_cyc"),
             ("gnr", "default", "1", "inst_retired.any_p", "cpu_clk_unhalted.thread_p"),
+            ("v2", "default", "1", "inst_retired", "cpu_cycles"),
+            ("v3", "default", "1", "inst_retired", "cpu_cycles"),
             ("generic", "default", "core", "instructions", "cycles"),
             ("generic", "two_counters", "execution", "instructions", "cycles"),
         ]
@@ -243,10 +255,73 @@ class TestPMU(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pmu.parse_stat(gnr, "4", bad)
 
+    def test_neoverse_profiles(self):
+        reference = pmu.load_profile(platform="gnr")
+        keys = list(reference.metrics(counts(reference)))
+        for platform, correction, expected in [
+            ("v2", "br_mis_pred", (0.23, 0.19, 0.205, 0.375)),
+            ("v3", "stall_frontend_flush", (0.18, 0.20, 0.17, 0.45)),
+        ]:
+            with self.subTest(platform=platform):
+                profile = pmu.load_profile(platform=platform)
+                self.assertTrue(profile.selector("1").startswith("{r08/name=inst_retired/,"))
+                self.assertNotIn("stall_slot", profile.groups["1"])
+                data = counts(profile)
+                data.update({
+                    ("1", "stall_slot_frontend"): 200, ("1", "stall_slot_backend"): 200,
+                    ("1", "op_retired"): 75, ("1", correction): 2,
+                    ("2", "br_mis_pred_retired"): 5, ("2", "inst_retired"): 2000,
+                    ("3", "inst_retired"): 4000, ("3", "l1i_tlb_refill"): 8,
+                    ("4", "inst_retired"): 8000, ("4", "l1d_tlb_refill"): 40,
+                    ("5", "inst_retired"): 5000, ("5", "ll_cache_miss_rd"): 20,
+                })
+                m = profile.metrics(data)
+                self.assertEqual(list(m), keys)
+                for key, value in zip(keys[3:7], expected):
+                    self.assertAlmostEqual(m[key], value)
+                self.assertTrue(all(m[key] is None for key in keys[7:15]))
+                self.assertEqual(m["branch_mispredict_rate"], 0.05)
+                self.assertEqual(m["branch_mpki"], 2.5)
+                self.assertEqual(m["l1_itlb_mpki"], 2)
+                self.assertEqual(m["l1_dtlb_mpki"], 5)
+                self.assertEqual(m["l3_mpki"], 4)
+                data["1", "op_spec"] = 0
+                self.assertIsNone(profile.metrics(data)["bad_speculation"])
+                self.assertIsNone(profile.metrics(data)["retiring"])
+
+    def test_neoverse_tlb_events_and_offline_summary(self):
+        for platform, code_i, code_d in [("v2", "r35", "r34"), ("v3", "r813d", "r813c")]:
+            profile = pmu.load_profile(platform=platform)
+            itlb = "itlb_walk_rd" if platform == "v3" else "itlb_walk"
+            dtlb = "dtlb_walk_rw" if platform == "v3" else "dtlb_walk"
+            self.assertEqual(profile.groups["3"][itlb], code_i)
+            self.assertEqual(profile.groups["4"][dtlb], code_d)
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                for i in (1, 2):
+                    item = path / f"case_{i}.pmu"
+                    item.mkdir()
+                    meta = dict(**profile.identity, groups=profile.groups, repeat=1)
+                    (item / "result.json").write_text(json.dumps(meta))
+                    pmu.write_csv(item / "raw.csv", raw_rows(profile, {
+                        ("3", itlb): 2, ("4", dtlb): 1, ("4", "inst_retired"): i * 1000,
+                    }))
+                with patch.object(pmu, "platform_id", side_effect=AssertionError):
+                    adapter.report(path, quiet=True)
+                with (path / "summary/benchmark_metrics.csv").open() as stream:
+                    row, = csv.DictReader(stream)
+                self.assertEqual(row["platform"], platform)
+                self.assertEqual(row["tma_core_bound"], "n.a.")
+                self.assertEqual(float(row["itlb_walk_rate"]), 0.2)
+                self.assertAlmostEqual(float(row["dtlb_walk_mpki"]), 2 / 3)
+
     def test_gnr_group_denominators(self):
         profile = pmu.load_profile(platform="gnr")
         data = counts(profile)
         data.update({
+            ("1", "topdown.slots_p"): 400, ("1", "topdown.backend_bound_slots"): 120,
+            ("1", "uops_retired.slots"): 160,
+            ("2", "topdown.slots_p"): 200, ("2", "topdown.memory_bound_slots"): 20,
             ("4", "l2_rqsts.all_demand_data_rd"): 6, ("4", "l2_rqsts.all_rfo"): 4,
             ("4", "l2_rqsts.demand_data_rd_miss"): 2, ("4", "l2_rqsts.rfo_miss"): 3,
             ("4", "inst_retired.any_p"): 2000, ("4", "uops_retired.slots"): 70,
@@ -259,7 +334,8 @@ class TestPMU(unittest.TestCase):
         self.assertAlmostEqual(metrics["l1d_miss_ratio"], (10 / 2000) / (800 / 4000))
         self.assertEqual(metrics["l1d_mpki"], 5)
         self.assertEqual(metrics["l2_miss_ratio"], 0.5)
-        self.assertEqual(metrics["tma_light_operations"], 0.30)
+        self.assertAlmostEqual(metrics["tma_core_bound"], 0.20)
+        self.assertAlmostEqual(metrics["tma_light_operations"], 0.35)
         self.assertEqual(metrics["tma_heavy_operations"], 0.05)
         self.assertAlmostEqual(metrics["l1_dtlb_miss_ratio"], 0.75)
         self.assertAlmostEqual(metrics["l1_dtlb_mpki"], 150)
@@ -269,6 +345,52 @@ class TestPMU(unittest.TestCase):
         data["3", "mem_inst_retired.any"] = 0
         self.assertIsNone(profile.metrics(data)["l1d_miss_ratio"])
         self.assertEqual(profile.metrics(data)["l1d_mpki"], 5)
+
+    def test_gnr_residuals_handle_noise_and_missing_denominators(self):
+        profile = pmu.load_profile(platform="gnr")
+        data = counts(profile)
+        data["1", "topdown.slots_p"] = 200
+        metrics = profile.metrics(data)
+        self.assertEqual(metrics["tma_core_bound"], 0)
+        self.assertEqual(metrics["tma_light_operations"], 0)
+        for group in ("1", "2", "4"):
+            invalid = data.copy()
+            invalid[group, "topdown.slots_p"] = 0
+            metrics = profile.metrics(invalid)
+            if group in ("1", "2"):
+                self.assertIsNone(metrics["tma_core_bound"])
+            if group in ("1", "4"):
+                self.assertIsNone(metrics["tma_light_operations"])
+
+    def test_zen5_topdown_uses_first_group_and_local_split_ratios(self):
+        profile = pmu.load_profile(platform="zen5")
+        data = counts(profile)
+        data.update({
+            ("1", "de_no_dispatch_per_slot.no_ops_from_frontend"): 160,
+            ("1", "de_no_dispatch_per_slot.backend_stalls"): 320,
+            ("1", "de_src_op_disp.all"): 320,
+            ("1", "ex_ret_ops"): 200,
+            ("2", "de_no_dispatch_per_slot.no_ops_from_frontend"): 400,
+            ("2", "custom.de_no_dispatch_per_slot.no_ops_from_frontend.cmask8"): 20,
+            ("2", "ex_no_retire.load_not_complete"): 25,
+            ("3", "ex_ret_brn_misp"): 30, ("3", "bp_redirects.resync"): 10,
+            ("3", "ex_ret_instr"): 2000, ("3", "ex_ret_ucode_ops"): 8,
+        })
+        metrics = profile.metrics(data)
+        for parent, first, second, share, part in [
+            ("frontend_bound", "fetch_latency", "fetch_bandwidth", 0.20, 0.08),
+            ("backend_bound", "memory_bound", "core_bound", 0.40, 0.10),
+            ("bad_speculation", "branch_mispredicts", "machine_clears", 0.15, 0.1125),
+            ("retiring", "heavy_operations", "light_operations", 0.25, 0.01),
+        ]:
+            self.assertAlmostEqual(metrics[parent], share)
+            self.assertAlmostEqual(metrics["tma_" + first], part)
+            self.assertAlmostEqual(metrics["tma_" + second], share - part)
+        self.assertEqual(metrics["branch_mpki"], 15)
+        self.assertEqual(metrics["branch_mispredict_rate"], 0.3)
+        data["2", "de_no_dispatch_per_slot.no_ops_from_frontend"] = 0
+        self.assertIsNone(profile.metrics(data)["tma_fetch_latency"])
+        self.assertIsNone(profile.metrics(data)["tma_fetch_bandwidth"])
 
     def test_zen5_sources(self):
         profile = pmu.load_profile(platform="zen5")
@@ -284,7 +406,7 @@ class TestPMU(unittest.TestCase):
         })
         metrics = profile.metrics(data)
         self.assertEqual(len(metrics), 33)
-        self.assertAlmostEqual(metrics["tma_light_operations"], 100 / 1600 - 100 / 3200)
+        self.assertAlmostEqual(metrics["tma_light_operations"], 100 / 800 - 100 / 3200)
         self.assertAlmostEqual(metrics["l1d_miss_ratio"], 0.25)
         self.assertAlmostEqual(metrics["l3_miss_ratio"], 0.25)
         self.assertAlmostEqual(metrics["l2_miss_ratio"], 0.04)

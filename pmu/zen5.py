@@ -38,27 +38,27 @@ EVENTS = {
     "ls_l1_d_tlb_miss.all_l2_miss": "rf045",
 }
 
-# Each pass measures instructions and cycles. Numeric suffixes denote the
-# execution supplying a denominator. Normalize before combining passes.
+# Group 1 supplies every top-level slot fraction. Groups 2 and 3 measure
+# the component shares using denominators from the same execution.
 DEFAULT_GROUPS = {
     "1": (
         INSTRUCTIONS, CYCLES,
         "de_no_dispatch_per_slot.no_ops_from_frontend",
-        "custom.de_no_dispatch_per_slot.no_ops_from_frontend.cmask8",
-        BRANCHES, MISPREDICTED,
+        "de_no_dispatch_per_slot.backend_stalls",
+        "de_src_op_disp.all",
+        "ex_ret_ops",
     ),
     "2": (
         INSTRUCTIONS, CYCLES,
-        "de_src_op_disp.all",
-        "ex_ret_ops",
-        MISPREDICTED,
-        "bp_redirects.resync",
+        "de_no_dispatch_per_slot.no_ops_from_frontend",
+        "custom.de_no_dispatch_per_slot.no_ops_from_frontend.cmask8",
+        "ex_no_retire.load_not_complete",
+        "ex_no_retire.not_complete",
     ),
     "3": (
         INSTRUCTIONS, CYCLES,
-        "de_no_dispatch_per_slot.backend_stalls",
-        "ex_no_retire.load_not_complete",
-        "ex_no_retire.not_complete",
+        BRANCHES, MISPREDICTED,
+        "bp_redirects.resync",
         "ex_ret_ucode_ops",
     ),
     "4": (
@@ -103,21 +103,20 @@ BRANCH_GROUPS = {
 def default_metrics(counts):
     slots_1 = 8 * counts["1", CYCLES]
     frontend = counts["1", "de_no_dispatch_per_slot.no_ops_from_frontend"]
-    latency = 8 * counts["1", "custom.de_no_dispatch_per_slot.no_ops_from_frontend.cmask8"]
+    backend = counts["1", "de_no_dispatch_per_slot.backend_stalls"]
+    retired = counts["1", "ex_ret_ops"]
+    wasted = counts["1", "de_src_op_disp.all"] - retired
+    retiring = ratio(retired, slots_1)
 
-    slots_2 = 8 * counts["2", CYCLES]
-    retired = counts["2", "ex_ret_ops"]
-    wasted = counts["2", "de_src_op_disp.all"] - retired
-    mispredicted = counts["2", MISPREDICTED]
-    redirects = counts["2", "bp_redirects.resync"]
+    frontend_2 = counts["2", "de_no_dispatch_per_slot.no_ops_from_frontend"]
+    latency = 8 * counts["2", "custom.de_no_dispatch_per_slot.no_ops_from_frontend.cmask8"]
+    waiting_load = counts["2", "ex_no_retire.load_not_complete"]
+    stalled = counts["2", "ex_no_retire.not_complete"]
+
+    mispredicted = counts["3", MISPREDICTED]
+    redirects = counts["3", "bp_redirects.resync"]
     recovery_events = mispredicted + redirects
-
-    slots_3 = 8 * counts["3", CYCLES]
-    backend = counts["3", "de_no_dispatch_per_slot.backend_stalls"]
-    waiting_load = counts["3", "ex_no_retire.load_not_complete"]
-    stalled = counts["3", "ex_no_retire.not_complete"]
-    retiring = ratio(retired, slots_2)
-    heavy = ratio(counts["3", "ex_ret_ucode_ops"], slots_3)
+    heavy = ratio(counts["3", "ex_ret_ucode_ops"], 8 * counts["3", CYCLES])
     light = retiring - heavy if retiring is not None and heavy is not None else None
 
     icache_fills = counts["4", "ic_cache_fill_l2"] + counts["4", "ic_cache_fill_sys"]
@@ -145,20 +144,20 @@ def default_metrics(counts):
     return {
         **execution_metrics(counts["1", INSTRUCTIONS], counts["1", CYCLES]),
         "frontend_bound": ratio(frontend, slots_1),
-        "backend_bound": ratio(backend, slots_3),
-        "bad_speculation": ratio(wasted, slots_2),
+        "backend_bound": ratio(backend, slots_1),
+        "bad_speculation": ratio(wasted, slots_1),
         "retiring": retiring,
-        "tma_fetch_latency": ratio(latency, slots_1),
-        "tma_fetch_bandwidth": ratio(frontend - latency, slots_1),
-        "tma_core_bound": ratio(backend * (stalled - waiting_load), slots_3 * stalled),
-        "tma_memory_bound": ratio(backend * waiting_load, slots_3 * stalled),
-        "tma_branch_mispredicts": ratio(wasted * mispredicted, slots_2 * recovery_events),
-        "tma_machine_clears": ratio(wasted * redirects, slots_2 * recovery_events),
+        "tma_fetch_latency": ratio(frontend * latency, slots_1 * frontend_2),
+        "tma_fetch_bandwidth": ratio(frontend * (frontend_2 - latency), slots_1 * frontend_2),
+        "tma_core_bound": ratio(backend * (stalled - waiting_load), slots_1 * stalled),
+        "tma_memory_bound": ratio(backend * waiting_load, slots_1 * stalled),
+        "tma_branch_mispredicts": ratio(wasted * mispredicted, slots_1 * recovery_events),
+        "tma_machine_clears": ratio(wasted * redirects, slots_1 * recovery_events),
         "tma_light_operations": light,
         "tma_heavy_operations": heavy,
         **miss_metrics(
-            "branch", counts["1", MISPREDICTED], counts["1", BRANCHES],
-            counts["1", INSTRUCTIONS], rate_name="branch_mispredict_rate",
+            "branch", mispredicted, counts["3", BRANCHES],
+            counts["3", INSTRUCTIONS], rate_name="branch_mispredict_rate",
         ),
         **miss_metrics("l1i", icache_fills, icache_accesses, counts["4", INSTRUCTIONS]),
         **miss_metrics("l1_itlb", itlb_misses, itlb_accesses, instructions_5),

@@ -24,11 +24,11 @@ PMU_PROFILE=branch PMU_REPEAT=2 ~/runspec/pmu/collect_pmu.py -o branch -- ./prog
 
 ## 平台与采集方案
 
-先选平台（`platform`），再选该平台的采集方案（`profile`）。同一条命令可在 Zen 5 和 GNR 上运行。采集时命令行选项优先，其次是环境变量，最后是默认值。
+先选平台（`platform`），再选该平台的采集方案（`profile`）。同一条命令可在 Zen 5、GNR、Neoverse V2 和 V3 上运行。采集时命令行选项优先，其次是环境变量，最后是默认值。
 
 | 命令行 | 环境变量 | 默认值 | 作用 |
 |---|---|---|---|
-| `--platform` | `PMU_PLATFORM` | `auto` | 自动识别 CPU，也可手动指定 `zen5`、`gnr`、`generic` |
+| `--platform` | `PMU_PLATFORM` | `auto` | 自动识别 CPU，也可手动指定 `zen5`、`gnr`、`v2`、`v3`、`generic` |
 | `--profile` | `PMU_PROFILE` | `default` | 可选 `branch`、`generic`、`two_counters` 或可信的 Python 配置路径 |
 | `--repeat` | `PMU_REPEAT` | `1` | 每条输入命令的采集轮数，必须为正整数 |
 | `--perf` | `PMU_PERF` | 先找 `~/perf`，再查 `PATH` | perf 可执行文件 |
@@ -37,6 +37,8 @@ PMU_PROFILE=branch PMU_REPEAT=2 ~/runspec/pmu/collect_pmu.py -o branch -- ./prog
 |---|---|---|---|
 | `zen5` | AuthenticAMD，Family 26，Model 2 | 8 组，33 项指标 | 1 组，7 项指标 |
 | `gnr` | GenuineIntel，Family 6，Model 173 | 5 组，33 项指标 | 1 组，7 项指标 |
+| `v2` | Arm implementer 0x41，CPU part 0xd4f | 5 组，33 列 | 1 组，7 项指标 |
+| `v3` | Arm implementer 0x41，CPU part 0xd83 | 5 组，33 列 | 1 组，7 项指标 |
 | `generic` | 其他 CPU | 1 组，5 项通用指标 | 未定义 |
 
 ### branch
@@ -47,25 +49,39 @@ PMU_PROFILE=branch PMU_REPEAT=2 ~/runspec/pmu/collect_pmu.py -o branch -- ./prog
 |---|---|---|
 | Zen 5 | `ex_ret_brn` (`r00c2`) | `ex_ret_brn_misp` (`r00c3`) |
 | GNR | `br_inst_retired.all_branches` (`r00c4`) | `br_misp_retired.all_branches` (`r00c5`) |
+| Neoverse V2 / V3 | `br_retired` (`r21`) | `br_mis_pred_retired` (`r22`) |
 
 ### default
 
-Zen 5 和 GNR 的默认方案输出指令数、周期数和工作簿中的 31 项指标。Zen 5 的组号为 `1` 到 `8`，GNR 的组号为 `1` 到 `5`，平台由 `platform` 字段标识。同号组在两台机器上的用途可以不同。首轮第 1 组日志为 `001-1.perf`，在 Python 中用字符串组号访问计数，如 `counts["4", "l2_rqsts.rfo_miss"]`。通用配置和自定义配置保留各自的组名。
+四个平台的默认方案均输出指令数、周期数和工作簿中的 31 项指标。Zen 5 的组号为 `1` 到 `8`，其余平台为 `1` 到 `5`，平台由 `platform` 字段标识。同号组在不同平台上的用途可以不同。首轮第 1 组日志为 `001-1.perf`，在 Python 中用字符串组号访问计数，如 `counts["4", "l2_rqsts.rfo_miss"]`。通用配置和自定义配置保留各自的组名。
 
 每组都测退休指令和核心周期。Zen 5 前两项为 `r00c0`、`r0076`，GNR 最后两项为 `r003c`、`r00c0`。GNR 第 1 组将 PMC0 专属事件放在首位，第 2、3、4 组的前四项都要求 PMC0–3，保持列表顺序。旧版分组日志不再适用，汇总时会核对 `result.json` 中的分组配置。
 
-| 组号 | Zen 5 | GNR |
-|---|---|---|
-| 1 | 主 IPC、前端与分支 | 主 IPC、一级槽位、前端及错误推测 |
-| 2 | 错误推测和退休 | 后端、ITLB 和 L3 |
-| 3 | 后端与微码操作 | L1I、分支、退休访存和 STLB 命中 |
-| 4 | L1I | L2 读写、L1D 回填估计和退休拆分 |
-| 5 | ITLB 与取指遍历 | 数据页表遍历 |
-| 6 | L1D 和 L1 DTLB | — |
-| 7 | L3 供数来源估计 | — |
-| 8 | L2 读写和数据页表遍历 | — |
+| 组号 | Zen 5 | GNR | Neoverse V2 / V3 |
+|---|---|---| --- |
+| 1 | 主 IPC、一级四项槽位 | 主 IPC、一级槽位、前端及错误推测 | 主 IPC、一级槽位 |
+| 2 | 前端延迟和后端等待 | 后端、ITLB 和 L3 | 退休分支及误预测 |
+| 3 | 退休分支、重启和微码操作 | L1I、分支、退休访存和 STLB 命中 | L1I、ITLB 和取指遍历 |
+| 4 | L1I | L2 读写、L1D 回填估计和退休拆分 | L1D、DTLB 和数据遍历 |
+| 5 | ITLB 与取指遍历 | 数据页表遍历 | 统一 L2 和 LLC 读 |
+| 6 | L1D 和 L1 DTLB | — | — |
+| 7 | L3 供数来源估计 | — | — |
+| 8 | L2 读写和数据页表遍历 | — | — |
 
 `--profile generic` 在各平台均可使用，采集 Linux 的 cycles、instructions、branches、branch-misses。实际支持取决于目标 PMU、内核、权限及硬件计数器数量。若最多只能同时测两项，可用内置的 `two_counters`。仅在确认事件编码和计数器限制匹配时手动选择特定架构。
+
+### Neoverse V2 / V3
+
+```bash
+PMU_PROFILE=default ~/runspec/pmu/collect_pmu.py -o trial -- ./program
+~/runspec/pmu/collect_pmu.py --report trial
+```
+
+- 每组都含 `inst_retired` 和 `cpu_cycles`。使用 `r08/name=inst_retired/` 等原始选择器，适配名称不同的 Arm 核心 PMU。默认方案需要一个周期计数器和至多六个可编程计数器。硬件或虚拟机无法同时调度时，采集报错退出。
+- 第 1 组用前端和后端停顿槽之和代替 `stall_slot`。V2 每周期 8 槽，用 `br_mis_pred` 做 1、3、4 周期的前端、后端和错误推测修正。V3 每周期 10 槽，将 `stall_frontend_flush` 对应的比例从前端转到错误推测。第 2 组的分支指标都只用退休事件。各项均按比例输出。缺少等价的总槽位拆分时，8 项二级 TMA 在 CSV 显示 `n.a.`，在 JSON 为 `null`。
+- V2 使用标准 TLB 访问及遍历事件，数据侧遍历可能包含软件预取。V3 用 `l1i_tlb_rd`、`l1d_tlb_rw`、`itlb_walk_rd` 和 `dtlb_walk_rw` 选择需求请求。两代的 `l1d_tlb_refill` 均可能包含预取，访问分母与回填范围存在差异。
+- V2 的 L1D 采用回填与访问，V3 使用 `l1d_cache_miss` 和 `l1d_cache_rw`。两代的 L1I 和 L2 使用内核预定义的回填与访问指标。统一 L2 包含取指，V3 的 L2 还计入预取。沿用 `l3_*` 列名展示 LLC 读，具体层级由硬件配置决定，不含写分配。不能直接等同于 x86 的数据读写请求。
+- 指标依据为 Arm [V2](https://documentation-service.arm.com/static/66f715dc1669c0388dca6d08) 和 [V3](https://documentation-service.arm.com/static/66f71ac61669c0388dca6d9b) 的 Core Telemetry Specification，以及内核 [N2/V2](https://github.com/torvalds/linux/tree/master/tools/perf/pmu-events/arch/arm64/arm/neoverse-n2-v2) 和 [V3](https://github.com/torvalds/linux/tree/master/tools/perf/pmu-events/arch/arm64/arm/neoverse-v3) 事件表。V2 已实机短测，V3 仅验证了编码、公式和离线汇总。
 
 ## Python 调用与扩展
 
@@ -89,7 +105,7 @@ print(metrics)
 args = pmu.command(["./program", "arg 1"], output="run-dir", stdin="input.txt")
 ```
 
-内置方案按平台放在 [zen5.py](zen5.py) 和 [gnr.py](gnr.py)。每个平台的 `EVENTS` 只定义一次事件名与编码。为现有平台增加方案时，参考 `BRANCH_GROUPS` 按顺序选取事件，实现指标函数，再把二者登记到该平台的 `PROFILES`。其他平台无需同步增加同名方案。新平台的自动识别和注册在 [__init__.py](__init__.py) 中。
+内置方案按平台放在 [zen5.py](zen5.py)、[gnr.py](gnr.py) 和 [neoverse.py](neoverse.py)。每个平台的 `EVENTS` 只定义一次事件名与编码。为现有平台增加方案时，参考 `BRANCH_GROUPS` 按顺序选取事件，实现指标函数，再把二者登记到该平台的 `PROFILES`（Arm 为 `V2_PROFILES` 或 `V3_PROFILES`）。其他平台无需同步增加同名方案。新平台的自动识别和注册在 [__init__.py](__init__.py) 中。
 
 临时方案也可以独立保存为 `example.py`，通过 `--profile /path/to/example.py` 或 `PMU_PROFILE=/path/to/example.py` 加载。
 
@@ -178,14 +194,14 @@ export OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1
 | `benchmark_raw.csv` | 同一轮次同一 benchmark 内，按组和事件汇总的计数 |
 | `benchmark_metrics.csv` | 由上述汇总计数计算的指标，不对各条命令的比率做算术平均 |
 
-内置配置在 `metrics.csv` 和 `benchmark_metrics.csv` 的标识列之后依次输出 `instructions`、`cycles`、`ipc`。`result.json` 的 `metrics` 字段使用相同名称。三项都取第一组，Zen 5 和 GNR 为 `1`，generic 为 `core`，two_counters 为 `execution`。
+内置配置在 `metrics.csv` 和 `benchmark_metrics.csv` 的标识列之后依次输出 `instructions`、`cycles`、`ipc`。`result.json` 的 `metrics` 字段使用相同名称。三项都取第一组，四个硬件平台均为 `1`，generic 为 `core`，two_counters 为 `execution`。
 
-同一轮 SPEC 的不同输入命令先累加第一组指令数和周期数，再相除得到 IPC。采集器的 `--repeat N` 也按第一组累计 N 轮，runspec 的各轮则分别输出。其他组重复采集的指令和周期不计入这两个总数。MPKI 等指标仍使用各自同组分母。Zen 5 和 GNR 的每组 IPC 仍在 `raw.csv`、`benchmark_raw.csv` 的退休指令行以及 `result.json` 的 `group_ipc` 中保留。
+同一轮 SPEC 的不同输入命令先累加第一组指令数和周期数，再相除得到 IPC。采集器的 `--repeat N` 也按第一组累计 N 轮，runspec 的各轮则分别输出。其他组重复采集的指令和周期不计入这两个总数。MPKI 等指标仍使用各自同组分母。四个硬件平台的每组 IPC 仍在 `raw.csv`、`benchmark_raw.csv` 的退休指令行以及 `result.json` 的 `group_ipc` 中保留。
 
 比率和槽位占比以小数存储，如 0.125 表示 12.5%。MPKI 按每千条退休指令计。GNR 的 L1I 和指令 TLB 缺少同口径访问分母，三个比率输出 `n.a.`，MPKI 正常计算。其他分母为零时也输出 `n.a.`。
 
-- Zen 5 的轻量操作占比为第 2 组退休占比减去第 3 组微码占比，两组各用本组周期数乘 8 作分母。第 6 组 L1D 按需求数据回填计，分母从派发数中扣除软件预取。L2 数据读写请求不含 L2 自身预取，仍可能包含上游预取。L3 使用第 7 组的总回填及本地来源估计。
-- GNR 第 4 组的 L2 数据读与 RFO 之和除以本组指令数，再除以第 3 组的每指令退休访存数，得到 L1D 未命中率估计值。L1D MPKI 只使用第 4 组。L2 读写未命中率使用第 4 组，L3 只计核外需求读。第 5 组的 DTLB 遍历与第 3 组的 STLB 命中分别按本组分母归一化后相加。
+- Zen 5 第 1 组同时测量四项一级指标。第 2 组内计算完全断供占前端空槽的比例，以及等待加载占无退休周期的比例，分别分摊第 1 组的前端和后端受限。第 3 组内计算分支误预测与重启占比，分摊第 1 组的错误推测。轻量操作占比为第 1 组退休占比减去第 3 组微码占比。第 6 组 L1D 按需求数据回填计，分母从派发数中扣除软件预取。L2 数据读写请求不含 L2 自身预取，仍可能包含上游预取。L3 使用第 7 组的总回填及本地来源估计。
+- GNR 核心受限为第 1 组后端占比减去第 2 组访存占比，轻量操作为第 1 组退休占比减去第 4 组重量级操作占比。两个差值最低为零。第 4 组的 L2 数据读与 RFO 之和除以本组指令数，再除以第 3 组的每指令退休访存数，得到 L1D 未命中率估计值。L1D MPKI 只使用第 4 组。L2 读写未命中率使用第 4 组，L3 只计核外需求读。第 5 组的 DTLB 遍历与第 3 组的 STLB 命中分别按本组分母归一化后相加。
 - 两机的部分 TLB 计数及 GNR 的取指、读写请求会计入预取。原始事件范围沿用工作簿，未通过关闭预取器改变测试条件。
 
 每组只统计进程用户态，保持强分组、固定组长和禁止缩放。GNR 的低位计数器顺序已按两台实机的约束排好。若普通用户无权访问 PMU、程序失败、计数缺失、全组为零、输出顺序错误或逐事件的启用和运行时间不相等，脚本返回非零。此时查看对应日志并换新目录重测。

@@ -184,7 +184,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, help="new output directory for a command")
     parser.add_argument("--report", type=Path, help="summarize command raw.csv files")
-    parser.add_argument("--platform", help="auto, zen5, gnr or generic (PMU_PLATFORM)")
+    parser.add_argument("--platform", help="auto, zen5, gnr, v2, v3 or generic (PMU_PLATFORM)")
     parser.add_argument("--profile",
                         help="default, branch, generic, two_counters or FILE.py (PMU_PROFILE)")
     parser.add_argument("--perf", help="perf executable (PMU_PERF, then ~/perf or PATH)")

@@ -91,6 +91,12 @@ BRANCH_GROUPS = {
 }
 
 
+def _remainder(total, part):
+    if total is None or part is None:
+        return None
+    return max(0, total - part)
+
+
 def default_metrics(counts):
     slots_1 = counts["1", "topdown.slots_p"]
     branch_slots = counts["1", "topdown.br_mispredict_slots"]
@@ -102,8 +108,7 @@ def default_metrics(counts):
     wasted = max(0, slots_1 - (bubbles - dropped + backend + retired))
 
     slots_2 = counts["2", "topdown.slots_p"]
-    memory = counts["2", "topdown.memory_bound_slots"]
-    core = max(0, counts["2", "topdown.backend_bound_slots"] - memory)
+    memory_bound = ratio(counts["2", "topdown.memory_bound_slots"], slots_2)
     instructions_2 = counts["2", INSTRUCTIONS]
     itlb_walks = counts["2", "itlb_misses.walk_completed"]
     itlb_misses = counts["2", "itlb_misses.stlb_hit"] + itlb_walks
@@ -115,8 +120,7 @@ def default_metrics(counts):
     branches = counts["3", BRANCHES]
 
     slots_4 = counts["4", "topdown.slots_p"]
-    retired_4 = counts["4", "uops_retired.slots"]
-    heavy = counts["4", "uops_retired.heavy"]
+    heavy = ratio(counts["4", "uops_retired.heavy"], slots_4)
     instructions_4 = counts["4", INSTRUCTIONS]
     l2_accesses = counts["4", "l2_rqsts.all_demand_data_rd"] + counts["4", "l2_rqsts.all_rfo"]
     l2_misses = counts["4", "l2_rqsts.demand_data_rd_miss"] + counts["4", "l2_rqsts.rfo_miss"]
@@ -135,20 +139,23 @@ def default_metrics(counts):
     mem_ops_5 = counts["5", "mem_inst_retired.any"]
     instructions_5 = counts["5", INSTRUCTIONS]
 
+    # Subtract fractions, never counts from two different executions.
+    backend_bound = ratio(backend, slots_1)
+    retiring = ratio(retired, slots_1)
     return {
         **execution_metrics(counts["1", INSTRUCTIONS], counts["1", CYCLES]),
         "frontend_bound": ratio(bubbles - dropped, slots_1),
-        "backend_bound": ratio(backend, slots_1),
+        "backend_bound": backend_bound,
         "bad_speculation": ratio(wasted, slots_1),
-        "retiring": ratio(retired, slots_1),
+        "retiring": retiring,
         "tma_fetch_latency": ratio(empty_slots - dropped, slots_1),
         "tma_fetch_bandwidth": ratio(max(0, bubbles - empty_slots), slots_1),
-        "tma_core_bound": ratio(core, slots_2),
-        "tma_memory_bound": ratio(memory, slots_2),
+        "tma_core_bound": _remainder(backend_bound, memory_bound),
+        "tma_memory_bound": memory_bound,
         "tma_branch_mispredicts": ratio(branch_slots, slots_1),
         "tma_machine_clears": ratio(max(0, wasted - branch_slots), slots_1),
-        "tma_light_operations": ratio(max(0, retired_4 - heavy), slots_4),
-        "tma_heavy_operations": ratio(heavy, slots_4),
+        "tma_light_operations": _remainder(retiring, heavy),
+        "tma_heavy_operations": heavy,
         **miss_metrics(
             "branch", mispredicted, branches, instructions_3, rate_name="branch_mispredict_rate"
         ),
