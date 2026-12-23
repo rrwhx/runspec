@@ -78,7 +78,7 @@ PMU_PROFILE=default ~/runspec/pmu/collect_pmu.py -o trial -- ./program
 ```
 
 - 每组都含 `inst_retired` 和 `cpu_cycles`。使用 `r08/name=inst_retired/` 等原始选择器，适配名称不同的 Arm 核心 PMU。默认方案需要一个周期计数器和至多六个可编程计数器。硬件或虚拟机无法同时调度时，采集报错退出。
-- 第 1 组用前端和后端停顿槽之和代替 `stall_slot`。V2 每周期 8 槽，用 `br_mis_pred` 做 1、3、4 周期的前端、后端和错误推测修正。V3 每周期 10 槽，将 `stall_frontend_flush` 对应的比例从前端转到错误推测。第 2 组的分支指标都只用退休事件。各项均按比例输出。缺少等价的总槽位拆分时，8 项二级 TMA 在 CSV 显示 `n.a.`，在 JSON 为 `null`。
+- 第 1 组用前端和后端停顿槽之和代替 `stall_slot`。V2 每周期 8 槽，用 `br_mis_pred` 做 1、3、4 周期的前端、后端和错误推测修正。V3 每周期 10 槽，将 `stall_frontend_flush` 对应的比例从前端转到错误推测。第 2 组的分支指标都只用退休事件。各项均按比例输出。8 项二级 TMA 缺少等价的总槽位拆分，保留指标列，值留空。
 - V2 使用标准 TLB 访问及遍历事件，数据侧遍历可能包含软件预取。V3 用 `l1i_tlb_rd`、`l1d_tlb_rw`、`itlb_walk_rd` 和 `dtlb_walk_rw` 选择需求请求。两代的 `l1d_tlb_refill` 均可能包含预取，访问分母与回填范围存在差异。
 - V2 的 L1D 采用回填与访问，V3 使用 `l1d_cache_miss` 和 `l1d_cache_rw`。两代的 L1I 和 L2 使用内核预定义的回填与访问指标。统一 L2 包含取指，V3 的 L2 还计入预取。沿用 `l3_*` 列名展示 LLC 读，具体层级由硬件配置决定，不含写分配。不能直接等同于 x86 的数据读写请求。
 - 指标依据为 Arm [V2](https://documentation-service.arm.com/static/66f715dc1669c0388dca6d08) 和 [V3](https://documentation-service.arm.com/static/66f71ac61669c0388dca6d9b) 的 Core Telemetry Specification，以及内核 [N2/V2](https://github.com/torvalds/linux/tree/master/tools/perf/pmu-events/arch/arm64/arm/neoverse-n2-v2) 和 [V3](https://github.com/torvalds/linux/tree/master/tools/perf/pmu-events/arch/arm64/arm/neoverse-v3) 事件表。V2 已实机短测，V3 仅验证了编码、公式和离线汇总。
@@ -198,7 +198,9 @@ export OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1
 
 同一轮 SPEC 的不同输入命令先累加第一组指令数和周期数，再相除得到 IPC。采集器的 `--repeat N` 也按第一组累计 N 轮，runspec 的各轮则分别输出。其他组重复采集的指令和周期不计入这两个总数。MPKI 等指标仍使用各自同组分母。四个硬件平台的每组 IPC 仍在 `raw.csv`、`benchmark_raw.csv` 的退休指令行以及 `result.json` 的 `group_ipc` 中保留。
 
-比率和槽位占比以小数存储，如 0.125 表示 12.5%。MPKI 按每千条退休指令计。GNR 的 L1I 和指令 TLB 缺少同口径访问分母，三个比率输出 `n.a.`，MPKI 正常计算。其他分母为零时也输出 `n.a.`。
+比率和槽位占比以小数存储，如 0.125 表示 12.5%。MPKI 按每千条退休指令计。GNR 的 L1I 和指令 TLB 缺少同口径访问分母，三个比率留空，MPKI 正常计算。
+
+指标不可用或分母为零时，CSV 文件和标准输出保留空字段，JSON 写入 `null`，Python 返回 `None`。实际测得的零值仍为数字。原始事件的 `count` 必须是非负整数，留空会导致汇总报错。
 
 - Zen 5 第 1 组同时测量四项一级指标。第 2 组内计算完全断供占前端空槽的比例，以及等待加载占无退休周期的比例，分别分摊第 1 组的前端和后端受限。第 3 组内计算分支误预测与重启占比，分摊第 1 组的错误推测。轻量操作占比为第 1 组退休占比减去第 3 组微码占比。第 6 组 L1D 按需求数据回填计，分母从派发数中扣除软件预取。L2 数据读写请求不含 L2 自身预取，仍可能包含上游预取。L3 使用第 7 组的总回填及本地来源估计。
 - GNR 核心受限为第 1 组后端占比减去第 2 组访存占比，轻量操作为第 1 组退休占比减去第 4 组重量级操作占比。两个差值最低为零。第 4 组的 L2 数据读与 RFO 之和除以本组指令数，再除以第 3 组的每指令退休访存数，得到 L1D 未命中率估计值。L1D MPKI 只使用第 4 组。L2 读写未命中率使用第 4 组，L3 只计核外需求读。第 5 组的 DTLB 遍历与第 3 组的 STLB 命中分别按本组分母归一化后相加。

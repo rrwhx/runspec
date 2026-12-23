@@ -286,10 +286,7 @@ def write_csv(path, rows, *, echo=False):
             writers.append(csv.DictWriter(sys.stdout, fields, lineterminator="\n"))
         for writer in writers:
             writer.writeheader()
-        for row in rows:
-            values = {k: "n.a." if v is None else v for k, v in row.items()}
-            for writer in writers:
-                writer.writerow(values)
+            writer.writerows(rows)
 
 
 def measurement_files(profile, directory, repeat):

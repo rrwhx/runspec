@@ -311,7 +311,7 @@ class TestPMU(unittest.TestCase):
                 with (path / "summary/benchmark_metrics.csv").open() as stream:
                     row, = csv.DictReader(stream)
                 self.assertEqual(row["platform"], platform)
-                self.assertEqual(row["tma_core_bound"], "n.a.")
+                self.assertEqual(row["tma_core_bound"], "")
                 self.assertEqual(float(row["itlb_walk_rate"]), 0.2)
                 self.assertAlmostEqual(float(row["dtlb_walk_mpki"]), 2 / 3)
 
@@ -599,6 +599,30 @@ class TestPMU(unittest.TestCase):
                 with file.open() as stream:
                     self.assertNotIn("cpu", next(csv.reader(stream)))
 
+    def test_missing_metrics_are_empty_in_csv_and_null_in_json(self):
+        profile = pmu.load_profile("branch", platform="v2")
+        values = {"br_retired": 0, "br_mis_pred_retired": 0}
+        counters = pmu.parse_stat(profile, "1", perf_text(profile, "1", values))
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "task"
+            output = io.StringIO()
+            with patch.object(worker, "measure", return_value=counters), \
+                    patch.object(worker, "adopt_unwaited_children"), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                args = ["--platform", "v2", "--profile", "branch", "-o", str(dest), "--", "prog"]
+                self.assertEqual(worker.main(args), 0)
+            metrics = json.loads((dest / "result.json").read_text())["metrics"]
+            self.assertIsNone(metrics["branch_mispredict_rate"])
+            self.assertEqual(metrics["branch_mpki"], 0)
+            adapter.report(dest, quiet=True)
+            for path in [dest / "metrics.csv", dest / "summary/metrics.csv",
+                         dest / "summary/benchmark_metrics.csv"]:
+                row, = csv.DictReader(io.StringIO(path.read_text()))
+                self.assertEqual(row["branch_mispredict_rate"], "")
+                self.assertEqual(row["branch_misses"], "0")
+                self.assertEqual(row["branch_mpki"], "0.0")
+            self.assertEqual(output.getvalue(), (dest / "metrics.csv").read_text())
+
     def test_report_quiet_preserves_csv(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -659,6 +683,7 @@ class TestPMU(unittest.TestCase):
                 ("wrong code", [dict(rows[0], raw="rffff"), *rows[1:]]),
                 ("multiplexed", [dict(rows[0], running_ns=999), *rows[1:]]),
                 ("invalid count", [dict(rows[0], count="n.a."), *rows[1:]]),
+                ("empty count", [dict(rows[0], count=""), *rows[1:]]),
                 ("zero group", [dict(r, count=0) for r in rows]),
             ]:
                 with self.subTest(reason=key):
