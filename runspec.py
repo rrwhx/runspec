@@ -400,11 +400,15 @@ class Runner:
             raise ValueError("cmd_prefix, cmd_builder, cmd_eval and cmd_script are mutually exclusive")
         if cmd_builder is not None and not callable(cmd_builder):
             raise TypeError("cmd_builder must be callable")
-        self._builder = cmd_builder if cmd_builder is not None else _load_builder(cmd_eval, cmd_script)
         self._iteration = 1
         self.repeat = repeat
         self.spec_dir = os.path.abspath(dir)
-        self.exe_dir = os.path.abspath(exe) if exe else ""
+        self.exe_dir = os.path.abspath(os.path.expanduser(exe)) if exe else ""
+        if self.exe_dir and not os.path.isdir(self.exe_dir):
+            if os.path.exists(self.exe_dir):
+                raise NotADirectoryError(f"--exe must point to a directory: {self.exe_dir}")
+            raise FileNotFoundError(f"--exe directory not found: {self.exe_dir}")
+        self._builder = cmd_builder if cmd_builder is not None else _load_builder(cmd_eval, cmd_script)
         self.benchmark_arg = benchmark
         self.size = size                       # user-facing, used for log_dir
         self.tune = tune
@@ -480,15 +484,13 @@ class Runner:
         self.json_path = self.log_dir + ".json"
         self._active_log_dir = self.log_dir
 
-        if not self.dry_run and self._cmd_uses_log_dir():
+        if not self.dry_run and (self._builder is not None or "%s" in cmd_prefix or redirect_stderr):
             os.makedirs(self.log_dir, exist_ok=True)
 
     # ------------------------------------------------------------------ helpers
 
-    def _cmd_uses_log_dir(self):
-        return self._builder is not None or "%s" in self.cmd_prefix or self.redirect_stderr
-
     def _apply_slimit(self):
+        """Adjust only the soft limit. Some macOS builds reject even valid changes."""
         if self.dry_run or self.slimit < 0:
             return
 
@@ -502,30 +504,17 @@ class Runner:
         def describe(limit):
             return "unlimited" if limit == infinity else f"{limit / (1 << 20):g} MiB"
 
-        if target != soft:
-            try:
-                # Never lower the hard limit: a later Runner invocation may
-                # need to raise the soft limit again in the same process.
+        try:
+            if target != soft:
                 resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
-            except (ValueError, OSError) as exc:
-                # Some macOS Python builds reject even setting the old limits
-                # back unchanged. A finite hard limit does not imply that the
-                # running executable's stack mapping can be resized.
-                print(
-                    f"[!] Cannot set stack soft limit to {describe(target)} "
-                    f"(requested {describe(requested)}): {exc}. "
-                    f"Keeping current soft limit {describe(soft)} and hard limit "
-                    f"{describe(hard)}; use --slimit -1 to skip stack-limit changes.",
-                    file=sys.stderr,
-                )
-                return
+        except (ValueError, OSError):
+            print(f"[!] Cannot set stack limit to {describe(target)}, keeping {describe(soft)}.",
+                  file=sys.stderr)
+            return
 
         if target != requested:
-            print(
-                f"[!] Requested stack limit {describe(requested)} exceeds the hard limit; "
-                f"using {describe(target)} without changing the hard limit.",
-                file=sys.stderr,
-            )
+            print(f"[!] Requested stack limit {describe(requested)}, "
+                  f"using {describe(target)} (hard limit).", file=sys.stderr)
 
     def _dir_prefix(self, benchmark):
         if self.spec == "2000":
@@ -570,12 +559,13 @@ class Runner:
         basename = os.path.basename(exe)
         match = re.search(r"_(base|peak)", basename)
         if not match:
-            raise RuntimeError(f"{basename} has no _base or _peak suffix")
-        pattern = glob.escape(os.path.join(self.exe_dir, basename[:match.end()])) + "*"
-        matches = glob.glob(pattern)
-        if not matches:
-            raise FileNotFoundError(f"no exe found for '{basename}' in {self.exe_dir}")
-        path = matches[0]
+            raise RuntimeError(f"Cannot use --exe with {basename!r}: expected _base or _peak")
+        prefix = basename[:match.end()]
+        with os.scandir(self.exe_dir) as entries:
+            path = next((e.path for e in entries
+                         if e.name.startswith(prefix) and e.is_file()), None)
+        if path is None:
+            raise FileNotFoundError(f"No file matching '{prefix}*' in --exe {self.exe_dir}")
         if not self.copy_exe:
             return path
         if not self.dry_run:
@@ -623,9 +613,10 @@ class Runner:
                     )
                     cmds.append(self._make_command(ctx, raw))
                 except Exception as exc:
-                    raise RuntimeError(
-                        f"{speccmds_filename}:{lineno}: cannot build command #{index}: {exc}"
-                    ) from exc
+                    if self.verbose:
+                        print(f"{speccmds_filename}:{lineno}: {line}", file=sys.stderr)
+                    location = f"{os.path.basename(speccmds_filename)}:{lineno}"
+                    raise RuntimeError(f"{exc} ({location})") from exc
                 logs.append(logfile)
         if not cmds:
             raise RuntimeError(f"no commands found in {speccmds_filename}")
@@ -721,7 +712,7 @@ class Runner:
                     r = self._failed_result(b, e)
                 results.append(r)
                 group.append(r)
-                if not self.dry_run:
+                if not self.dry_run and r["runtime"] is not None:
                     values = [r[key] if r[key] is not None else float("nan")
                               for key in ("reftime", "runtime", "ratio")]
                     print("%20s\t%.1f\t%.3f\t%.3f" % (r["name"], *values))
@@ -781,18 +772,14 @@ class Runner:
         failures = []
         with ThreadPoolExecutor(max_workers=self.threads) as executor:
             futures = {executor.submit(_run, t): t for t in all_tasks}
-            while futures:
-                done = next(as_completed(futures))
-                task_tuple = futures.pop(done)
-                b, work_dir, _c, task_str, idx = task_tuple
+            for done in as_completed(futures):
+                b, _, _, task_str, idx = futures.pop(done)
                 try:
                     rc, elapsed = done.result()
-                    if b in bench_info:
-                        bench_info[b]["runtime"] += elapsed
-                        if rc:
-                            bench_info[b]["exit_code"] = rc
+                    bench_info[b]["runtime"] += elapsed
                     now = datetime.now().strftime("%m-%d %H:%M:%S")
                     if rc:
+                        bench_info[b]["exit_code"] = rc
                         print(f"[{now}] FAIL: {b} #{idx}  {task_str}")
                         failures.append((b, idx, task_str))
                     else:
@@ -1068,9 +1055,7 @@ _CMD_EVAL_HELP = """\
 
 def _make_parser():
     p = argparse.ArgumentParser(
-        description=("Run spec cpu with prefix(none, qemu, perf, pin, dynamorio, strace, time), get log or performance,\n"
-                     "Spec run directory should be prepared carefully,\n"
-                     "Run test, train and ref in spec directory(00), or just -a setup(06,17,26), "),
+        description="Run SPEC CPU benchmarks from prepared run directories.",
         formatter_class=argparse.RawTextHelpFormatter,
         epilog=_CMD_EVAL_HELP)
     p.add_argument('-i', '--size', default="test",
@@ -1081,7 +1066,7 @@ def _make_parser():
     p.add_argument('--ext', default="", help="auto probe, need not set")
     p.add_argument('--suffix', default="", help="suffix of output file")
     p.add_argument('-t', '--threads', default=1, type=int,
-                   help="Allow N jobs at once;")
+                   help="maximum concurrent commands (default: 1)")
     p.add_argument('--repeat', default=1, type=int,
                    help="run the suite N times and summarize median runtimes (positive integer; default: 1)")
     p.add_argument('--redirect_stderr', action='store_true',
@@ -1090,7 +1075,7 @@ def _make_parser():
     p.add_argument('-n', '--dry_run', action='store_true',
                    help="build and print commands without launching them")
     p.add_argument('-v', '--verbose', action='store_true',
-                   help="Print cmd before exec cmd")
+                   help="print commands and include source paths in build errors")
     p.add_argument('--no-intfp', dest='intfp', action='store_false',
                    help="omit the default int_ or xfp_ prefix from log names")
     mode = p.add_mutually_exclusive_group()
@@ -1104,16 +1089,16 @@ def _make_parser():
     p.add_argument('--title', default="test_title")
     p.add_argument('--stamp', default="time")
     p.add_argument('--result_dir',
-                   default=os.path.expanduser('~') + '/runspec_result',
                    help="location of command logs, defaults to ~/runspec_result")
-    p.add_argument('--dir', default=".")
-    p.add_argument('--exe', default="", help="spec cpu exe dir")
-    p.add_argument('--no_copy_exe', action="store_true",
+    p.add_argument('--dir', default=".", help="SPEC root directory (default: current directory)")
+    p.add_argument('--exe', default="", metavar="DIR",
+                   help="directory containing replacement binaries, matched by "
+                        "<program>_base* or <program>_peak* (non-recursive)")
+    p.add_argument('--no_copy_exe', dest='copy_exe', action='store_false',
                    help="do not copy exe to run dir (default: copy when --exe is used)")
     p.add_argument('--slimit', type=int, default=2048,
-                   help="stack soft limit in MiB (default: 2048); -1 keeps current limits, "
-                        "0 requests the hard limit; capped by the hard limit. "
-                        "If the OS rejects the change, warn and keep current limits. Ignored in dry runs.")
+                   help="stack soft limit in MiB (default: 2048, capped by the hard limit)\n"
+                        "-1 keeps the current limit, 0 requests the hard limit")
     p.add_argument('--timeout', type=float, default=None,
                    help="max seconds per command; on timeout the process group is killed (rc=124). default: unlimited")
     return p
@@ -1124,19 +1109,8 @@ def _cli():
     if args.verbose:
         print(args, file=sys.stderr)
     try:
-        runner = Runner(
-            dir=args.dir, exe=args.exe, benchmark=args.benchmark,
-            size=args.size, tune=args.tune, ext=args.ext,
-            suffix=args.suffix, threads=args.threads,
-            redirect_stderr=args.redirect_stderr, loose=args.loose,
-            dry_run=args.dry_run, verbose=args.verbose,
-            intfp=args.intfp, cmd_prefix=args.cmd_prefix,
-            cmd_eval=args.cmd_eval, cmd_script=args.cmd_script,
-            title=args.title, stamp=args.stamp,
-            result_dir=args.result_dir, copy_exe=not args.no_copy_exe,
-            slimit=args.slimit, timeout=args.timeout, repeat=args.repeat,
-        )
-    except (FileNotFoundError, ValueError, RuntimeError) as e:
+        runner = Runner(**vars(args))
+    except (OSError, ValueError, RuntimeError) as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
     print("log dir is %s" % runner.log_dir, file=sys.stderr)

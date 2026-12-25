@@ -289,45 +289,21 @@ rm -rf benchspec/CPU/*/run/
 
 ## 使用
 
+用 `./runspec.py --help` 查看完整参数。在准备好运行目录后，可以先用 `-n` 预览命令，
+确认后去掉 `-n` 执行。结果默认写入 `~/runspec_result`。
+
 ```bash
-usage: runspec.py [-h] [-i {test,train,ref}] [-b BENCHMARK] [-T {base,peak}] [--ext EXT] [--suffix SUFFIX] [-t THREADS] [-l] [-n] [-v] [--no-intfp] [-c CMD_PREFIX | --cmd-eval EXPR | --cmd-script FILE] [--title TITLE]
-                  [--stamp STAMP] [--result_dir RESULT_DIR] [--dir DIR] [--slimit SLIMIT] [--repeat REPEAT]
-
-Run spec cpu with prefix(none, qemu, perf, pin, dynamorio, strace, time), get log or performance,
-Spec run directory should be prepared carefully,
-Run test, train and ref in spec directory(00), or just -a setup(06,17), 
-
-options:
-  -h, --help            show this help message and exit
-  -i {test,train,ref}, --size {test,train,ref}
-  -b BENCHMARK, --benchmark BENCHMARK
-                        按组、编号、名称或通配符筛选，多项用逗号分隔
-  -T {base,peak}, --tune {base,peak}
-  --ext EXT             auto probe, need not set
-  --suffix SUFFIX       suffix of output file
-  -t THREADS, --threads THREADS
-                        Allow N jobs at once;
-  --repeat REPEAT        Repeat the suite N times and summarize median runtimes (default: 1)
-  -l, --loose           ignore errors
-  -n, --dry_run         Don't actually run any cmd; just print them.
-  -v, --verbose         Print cmd before exec cmd
-  --no-intfp            去掉日志文件名默认的 int_ 或 xfp_ 前缀
-  -c CMD_PREFIX, --cmd-prefix CMD_PREFIX
-                        Shell 命令前缀，%s 替换为当前子命令的日志路径
-  --cmd-eval EXPR       用 Python 表达式生成完整命令
-  --cmd-script FILE     用 Python 脚本中的 build(ctx) 生成完整命令
-  --redirect_stderr     将外层命令的 stderr 写入 <log>.stderr
-  --title TITLE
-  --stamp STAMP
-  --result_dir RESULT_DIR
-                        location of command logs, defaults to ~/runspec_result
-  --dir DIR
-  --slimit SLIMIT       栈软限制（MiB），默认 2048；-1 不修改，0 请求硬上限；系统拒绝时提示并保留现状
+./runspec.py --dir /path/to/spec -i ref -b int -n
+./runspec.py --dir /path/to/spec2006 -i ref -b 400 --exe /path/to/build -n
 ```
 
 `-b` 支持组名（如 `int`、`fp`、`all`）、编号、完整名称以及以 `.` 或 `_` 为边界的前缀。
 通配符 `*`、`?`、`[...]` 按完整 benchmark 名称匹配，区分大小写。模式需加引号，
 例如 `-b '*gcc*'` 选取名称中包含 `gcc` 的项目，`-b '500,505,*gcc*'` 合并多个选择并去重。
+
+`--exe` 指向直接存放二进制文件的目录。例如 `speccmds.cmd` 指定 `perlbench_base.x64.gcc15`
+时，工具按 `perlbench_base*` 查找，允许使用其他编译配置。默认先复制到工作目录，
+加 `--no_copy_exe` 可直接运行原文件。命令构建失败时，加 `-v` 可查看完整路径和原始命令。
 
 ### 自定义执行命令
 
@@ -473,12 +449,9 @@ print(result["exit_code"], result["csv_path"], result["detail_csv_path"])
 子类可以继续覆写该方法。
 
 初始化会校验 SPEC 目录并准备输出目录，运行会打印结果并写入报告。
-`slimit` 只尝试设置调用进程的栈软限制，始终保留硬上限；超过硬上限时按上限设置并提示。
-传入 `slimit=-1` 或使用 dry run 可保持限制不变；`slimit=0` 请求现有硬上限，
-只有硬上限本身是 unlimited 时才会请求无限栈。
-部分 macOS Python 构建不允许在运行时调整栈，即使重新设置原值也可能失败。
-遇到系统拒绝时会输出警告并使用原限制继续运行，不会把未生效的请求当作设置成功。
-这不会增加实际可用的栈空间；如果 benchmark 本身需要更大的栈，仍需单独解决其运行环境限制。
+`slimit` 只调整调用进程的栈软限制，默认请求 2048 MiB，最多升至现有硬上限。
+`slimit=0` 请求硬上限，`slimit=-1` 或预览模式保持原值。
+部分 macOS Python 构建会拒绝调整栈，此时工具会提示并沿用原值。
 benchmark 子进程使用各自的工作目录，调用进程的当前目录保持不变。
 配置错误通过异常报告，benchmark 失败记录在返回结果中，报告写入失败可能抛出 `OSError`。
 返回记录保留原有的非有限浮点值表示，写入 JSON 时转换为 `null`。

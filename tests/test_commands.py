@@ -156,6 +156,59 @@ def build(ctx):
         self.assertIn("wrapper ./prog_base.new ./prog_base.new 'quoted arg' 1>file", result.stdout)
         self.assertEqual(list(self.work.iterdir()), [self.spec])
 
+    def test_invalid_exe_directory_fails_before_loading_script_or_creating_results(self):
+        self.script.write_text("raise RuntimeError('script should not be loaded')\n")
+        for path, message in [(self.root / "missing", "directory not found"),
+                              (self.script, "must point to a directory")]:
+            with self.subTest(path=path):
+                result = self.run_cli("--exe", str(path), "--cmd-script", str(self.script),
+                                      success=False)
+                self.assertEqual(result.stderr.strip(), f"--exe {message}: {path}")
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(self.results.exists())
+
+    def test_missing_replacement_shows_actual_pattern_and_command_location(self):
+        self.spec.write_text("-C .\n./perlbench_base.x64.gcc15 input\n")
+        builds = self.root / "base.gcc14"
+        builds.mkdir()
+        error = f"No file matching 'perlbench_base*' in --exe {builds} (speccmds.cmd:2)"
+        result = self.run_cli("--exe", str(builds), success=False)
+        self.assertIn(f"[!] 500.perlbench_r: {error}", result.stderr)
+        self.assertNotIn(str(self.work), result.stderr)
+        self.assertNotIn("nan", result.stdout)
+        bench = self.report()["benchmarks"][0]
+        self.assertEqual(bench["error"], error)
+        self.assertIsNone(bench["runtime"])
+
+        (builds / "perlbench_peak.gcc14").touch()
+        (builds / "perlbench_base.dir").mkdir()
+        (builds / "perlbench_base.bad").symlink_to("missing")
+        result = self.run_cli("--exe", str(builds), "-v", "-t", "2", success=False)
+        self.assertIn(f"{self.spec}:2: ./perlbench_base.x64.gcc15 input", result.stderr)
+        self.assertEqual(self.report()["benchmarks"][0]["error"], error)
+
+    def test_replacement_does_not_require_original_compiler_suffix(self):
+        self.spec.write_text("./perlbench_base.x64.gcc15\n")
+        builds = self.root / "base.gcc14"
+        builds.mkdir()
+        replacement = builds / "perlbench_base.x86_64.gcc14"
+        replacement.write_text("#!/bin/sh\necho replacement-ran\n")
+        replacement.chmod(0o755)
+        for flags in [["--no_copy_exe"], []]:
+            with self.subTest(flags=flags):
+                result = self.run_cli("--exe", str(builds), *flags)
+                self.assertIn("replacement-ran", result.stdout)
+                self.assertEqual((self.work / replacement.name).exists(), not flags)
+
+    def test_parallel_failure_is_recorded_alongside_completed_commands(self):
+        self.spec.write_text("touch first\nsh -c 'exit 7'\ntouch last\n")
+        self.run_cli("-t", "2", success=False)
+        self.assertTrue((self.work / "first").exists())
+        self.assertTrue((self.work / "last").exists())
+        report = self.report()
+        self.assertEqual(report["benchmarks"][0]["exit_code"], 7)
+        self.assertIsNone(report["geomean"])
+
     def test_benchmark_globs_and_log_prefix(self):
         self.spec.write_text("true\n")
         result = self.run_cli("-b", "500,*perl*,500.perlbench", "-c", 'env LOG="%s"')

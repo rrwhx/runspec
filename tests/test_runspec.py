@@ -81,9 +81,9 @@ class StackLimitTest(unittest.TestCase):
                     2048, (8 * MIB, 64 * MIB), failure=failure,
                 )
                 set_limit.assert_called_once_with(resource.RLIMIT_STACK, (64 * MIB, 64 * MIB))
-                self.assertIn('Keeping current soft limit 8 MiB', warning)
-                self.assertIn('--slimit -1', warning)
-                self.assertNotIn('using 64 MiB', warning)
+                self.assertIn('Cannot set stack limit to 64 MiB', warning)
+                self.assertIn('keeping 8 MiB', warning)
+                self.assertEqual(len(warning.splitlines()), 1)
 
     def test_native_limits_in_isolated_process(self):
         # This covers the actual macOS refusal, or a successful change on Linux,
